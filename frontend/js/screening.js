@@ -133,13 +133,16 @@ function initAdvancedSettings() {
     // OpenAI replaced numbered tiers (1–5) with Build / Launch / Grow; map old saved values.
     const LEGACY_OPENAI_TIERS = { "1": "build", "2": "build", "3": "launch", "4": "launch", "5": "grow" };
     let savedTier = localStorage.getItem("tierSelect");
+    let migrated = false;
     if (savedTier && LEGACY_OPENAI_TIERS[savedTier]) {
       savedTier = LEGACY_OPENAI_TIERS[savedTier];
       localStorage.setItem("tierSelect", savedTier);
+      migrated = true;
     }
     if (savedTier) tierSel.value = savedTier;
     const hasAny = advIds.some(id => localStorage.getItem(id) != null);
-    if (!hasAny) applyTierPreset("openai", tierSel.value || "build");
+    // A migrated tier gets its new preset; otherwise keep values the user saved.
+    if (!hasAny || migrated) applyTierPreset("openai", tierSel.value || "build");
     tierSel.addEventListener("change", () => {
       localStorage.setItem("tierSelect", tierSel.value);
       applyTierPreset("openai", tierSel.value);
@@ -177,7 +180,8 @@ function applyTierPreset(provider, tier) {
   };
   for (const [elId, key] of Object.entries(map)) {
     const el = document.getElementById(elId);
-    if (el) { el.value = preset[key]; savePref(elId, preset[key]); }
+    // Save directly: savePref is one shared debounce, so only the last field would persist.
+    if (el) { el.value = preset[key]; try { localStorage.setItem(elId, preset[key]); } catch {} }
   }
 }
 

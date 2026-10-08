@@ -1798,4 +1798,16 @@ def report_download(job_id: str, filename: str):
 
 # Serve static frontend from current directory at root — must be last (catch-all mount)
 import pathlib as _pathlib
-app.mount("/", StaticFiles(directory=str(_pathlib.Path(__file__).parent.parent / "frontend"), html=True), name="static")
+
+
+class _FrontendFiles(StaticFiles):
+    """Static files that browsers must revalidate (cheap 304 via ETag) on every
+    load, so a new deploy is picked up at once instead of mixing a fresh
+    index.html with days-old cached JS."""
+    def file_response(self, *args, **kwargs):
+        resp = super().file_response(*args, **kwargs)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+
+app.mount("/", _FrontendFiles(directory=str(_pathlib.Path(__file__).parent.parent / "frontend"), html=True), name="static")
