@@ -18,6 +18,68 @@ class RateLimitError(RuntimeError):
         self.retry_after = retry_after
 
 
+class LLMResponseError(RuntimeError):
+    """The API answered (so the call was billed) but the answer was unusable.
+
+    Carries the token usage of that response so retries are still counted.
+    """
+    def __init__(self, message: str, usage: Dict[str, Any] | None = None):
+        super().__init__(message)
+        self.usage = usage
+
+
+# Normalised token usage, identical across providers:
+#   input_tokens        all prompt tokens, cached ones included
+#   cached_input_tokens prompt tokens served from cache (billed at a lower rate)
+#   output_tokens       all generated tokens, reasoning/thinking included
+#   reasoning_tokens    the reasoning/thinking part of output_tokens
+#   api_calls           number of successful HTTP responses
+USAGE_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens", "api_calls")
+
+
+def empty_usage() -> Dict[str, Any]:
+    return {k: 0 for k in USAGE_KEYS}
+
+
+def add_usage(acc: Dict[str, Any], usage: Dict[str, Any] | None) -> None:
+    if not usage:
+        return
+    for k in USAGE_KEYS:
+        try:
+            acc[k] = acc.get(k, 0) + int(usage.get(k) or 0)
+        except (TypeError, ValueError):
+            pass
+    if usage.get("model_version"):
+        acc["model_version"] = usage["model_version"]
+
+
+def make_usage(input_tokens=0, cached_input_tokens=0, output_tokens=0,
+               reasoning_tokens=0, model_version: str = "") -> Dict[str, Any]:
+    def _i(v):
+        try:
+            return int(v or 0)
+        except (TypeError, ValueError):
+            return 0
+    return {
+        "input_tokens": _i(input_tokens),
+        "cached_input_tokens": _i(cached_input_tokens),
+        "output_tokens": _i(output_tokens),
+        "reasoning_tokens": _i(reasoning_tokens),
+        "api_calls": 1,
+        "model_version": str(model_version or ""),
+    }
+
+
+def parse_with_usage(content: str, usage: Dict[str, Any]) -> Dict[str, Any]:
+    """parse_llm_json + attach `_usage`; a parse failure keeps the usage."""
+    try:
+        out = parse_llm_json(content)
+    except Exception as e:
+        raise LLMResponseError(str(e), usage) from e
+    out["_usage"] = usage
+    return out
+
+
 def _coerce_eval(arr: Any) -> List[Dict[str, str]]:
     out: List[Dict[str, str]] = []
     if isinstance(arr, str):

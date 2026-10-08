@@ -92,13 +92,31 @@ function inferColumns(rows) {
 
 // ── OpenAI reasoning models ───────────────────────────────────────────────────
 
-// Reasoning-effort levels accepted by each model (Responses API `reasoning.effort`).
-// Models not listed here use the GPT-5 default set.
+// Reasoning-effort levels accepted by each model (Responses API `reasoning.effort`),
+// per the OpenAI model pages. Models not listed use the original GPT-5 set.
 const REASONING_EFFORTS_DEFAULT = ["minimal", "low", "medium", "high"];
+const _EFF_NONE_MAX   = ["none", "low", "medium", "high", "xhigh", "max"];
+const _EFF_LOW_MAX    = ["low", "medium", "high", "xhigh", "max"];
+const _EFF_NONE_XHIGH = ["none", "low", "medium", "high", "xhigh"];
+const _EFF_PRO        = ["medium", "high", "xhigh"];
 const REASONING_EFFORTS_BY_MODEL = {
-  "gpt-6-astra": ["low", "medium", "high", "xhigh", "max"],
-  "gpt-6.1-sol": ["low", "medium", "high", "xhigh", "max"],
-  "gpt-6-luna":  ["none", "low", "medium", "high", "xhigh", "max"],
+  "gpt-6-astra":   _EFF_LOW_MAX,
+  "gpt-6.1-sol":   _EFF_LOW_MAX,
+  "gpt-6-sol":     _EFF_NONE_MAX,
+  "gpt-6-luna":    _EFF_NONE_MAX,
+  "gpt-5.6-sol":   _EFF_NONE_MAX,
+  "gpt-5.6-terra": _EFF_NONE_MAX,
+  "gpt-5.6-luna":  _EFF_NONE_MAX,
+  "gpt-5.5":       _EFF_NONE_XHIGH,
+  "gpt-5.5-pro":   _EFF_PRO,
+  "gpt-5.4":       _EFF_NONE_XHIGH,
+  "gpt-5.4-mini":  _EFF_NONE_XHIGH,
+  "gpt-5.4-nano":  _EFF_NONE_XHIGH,
+  "gpt-5.4-pro":   _EFF_PRO,
+  "gpt-5.2":       _EFF_NONE_XHIGH,
+  "gpt-5.2-pro":   _EFF_PRO,
+  "gpt-5.1":       ["none", "low", "medium", "high"],
+  "gpt-5-pro":     ["high"],
 };
 const REASONING_EFFORT_LABELS = {
   none: "None", minimal: "Minimal", low: "Low", medium: "Medium",
@@ -108,12 +126,14 @@ const REASONING_EFFORT_LABELS = {
 function isOpenAIReasoningModel(model) { return /^gpt-[56]/.test(model || ""); }
 
 // Rebuild a reasoning-effort <select> with the levels the model supports,
-// keeping the current (or saved) choice when still valid, else "medium".
+// keeping the current (or saved) choice when still valid, else "medium"
+// (or the only level available, e.g. GPT-5 Pro = high).
 function syncReasoningEffortOptions(selectEl, model, storageKey) {
   if (!selectEl) return;
   const levels = REASONING_EFFORTS_BY_MODEL[model] || REASONING_EFFORTS_DEFAULT;
   const saved  = storageKey ? localStorage.getItem(storageKey) : null;
-  const wanted = [selectEl.value, saved].find(v => v && levels.includes(v)) || "medium";
+  const fallback = levels.includes("medium") ? "medium" : levels[0];
+  const wanted = [selectEl.value, saved].find(v => v && levels.includes(v)) || fallback;
   selectEl.innerHTML = "";
   levels.forEach(lv => {
     const opt = document.createElement("option");
@@ -121,4 +141,22 @@ function syncReasoningEffortOptions(selectEl, model, storageKey) {
     selectEl.appendChild(opt);
   });
   selectEl.value = wanted;
+}
+
+// ── Workspace (scopes the Runs & Queue list to this browser) ─────────────────
+
+function getWorkspaceCode() {
+  let code = null;
+  try { code = localStorage.getItem("workspace_code"); } catch {}
+  if (!code || !/^[A-Za-z0-9_-]{8,64}$/.test(code)) {
+    code = (window.crypto?.randomUUID?.() ||
+            Array.from({ length: 4 }, () => Math.random().toString(36).slice(2, 10)).join("")).replace(/-/g, "");
+    try { localStorage.setItem("workspace_code", code); } catch {}
+  }
+  return code;
+}
+
+function localDateYYYYMMDD(d = new Date()) {
+  const p = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}`;
 }

@@ -15,7 +15,7 @@ from typing import Any, Dict, Optional
 
 import requests
 
-from .base import RateLimitError, SYSTEM_INSTRUCTION, parse_llm_json
+from .base import RateLimitError, SYSTEM_INSTRUCTION, LLMResponseError, make_usage, parse_with_usage
 
 _API_URL = "https://api.anthropic.com/v1/messages"
 _API_VERSION = "2023-06-01"
@@ -108,6 +108,16 @@ def call_anthropic(
         )
 
     data = r.json()
+    # Anthropic's input_tokens excludes cache reads/writes; normalise to total input.
+    u = data.get("usage") or {}
+    cache_read = int(u.get("cache_read_input_tokens") or 0)
+    cache_write = int(u.get("cache_creation_input_tokens") or 0)
+    usage = make_usage(
+        input_tokens=int(u.get("input_tokens") or 0) + cache_read + cache_write,
+        cached_input_tokens=cache_read,
+        output_tokens=u.get("output_tokens"),
+        model_version=data.get("model") or "",
+    )
     content: Optional[str] = None
     try:
         content = data["content"][0]["text"].strip()
@@ -123,6 +133,6 @@ def call_anthropic(
             pass
 
     if not content:
-        raise RuntimeError(f"Invalid Anthropic response structure: {str(data)[:200]}")
+        raise LLMResponseError(f"Invalid Anthropic response structure: {str(data)[:200]}", usage)
 
-    return parse_llm_json(content)
+    return parse_with_usage(content, usage)

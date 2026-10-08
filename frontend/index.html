@@ -21,6 +21,7 @@
   <script src="js/utils.js" defer></script>
   <script src="js/screening.js" defer></script>
   <script src="js/fulltext.js" defer></script>
+  <script src="js/runs.js" defer></script>
   <script src="js/report.js" defer></script>
   <script src="js/app.js" defer></script>
 </head>
@@ -191,15 +192,24 @@
               <optgroup label="GPT-6 family (Reasoning)">
                 <option value="gpt-6-astra">GPT-6 Astra</option>
                 <option value="gpt-6.1-sol">GPT-6.1 Sol</option>
+                <option value="gpt-6-sol">GPT-6 Sol</option>
                 <option value="gpt-6-luna">GPT-6 Luna</option>
+              </optgroup>
+              <optgroup label="GPT-5.6 family (Reasoning)">
+                <option value="gpt-5.6-sol">GPT-5.6 Sol</option>
+                <option value="gpt-5.6-terra">GPT-5.6 Terra</option>
+                <option value="gpt-5.6-luna">GPT-5.6 Luna</option>
               </optgroup>
               <optgroup label="GPT-5 family (Reasoning)">
                 <option value="gpt-5.5">GPT-5.5</option>
+                <option value="gpt-5.5-pro">GPT-5.5 Pro</option>
                 <option value="gpt-5.4">GPT-5.4</option>
+                <option value="gpt-5.4-pro">GPT-5.4 Pro</option>
                 <option value="gpt-5.4-mini">GPT-5.4 Mini</option>
                 <option value="gpt-5.4-nano">GPT-5.4 Nano</option>
                 <option value="gpt-5.2">GPT-5.2</option>
                 <option value="gpt-5.2-pro">GPT-5.2 Pro</option>
+                <option value="gpt-5.1">GPT-5.1</option>
                 <option value="gpt-5">GPT-5</option>
                 <option value="gpt-5-pro">GPT-5 Pro</option>
                 <option value="gpt-5-mini">GPT-5 Mini</option>
@@ -497,6 +507,10 @@
           <input id="outputFilename" type="text" placeholder="screening_result" />
           <span class="output-ext-label">.csv / .xlsx</span>
         </label>
+        <label class="checkbox-field">
+          <input id="autoNameRuns" type="checkbox" checked />
+          <span>Name queued runs in the Report format — <code>YYYYMMDD - model - Nº teste - project</code>, using the output filename as the project and numbering tests automatically.</span>
+        </label>
       </div>
 
       <div id="sheetPickerWrap" class="hidden">
@@ -532,6 +546,10 @@
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
           Send to Backend
         </button>
+        <button id="btnQueue" class="btn btn-secondary" disabled title="Runs after your earlier queued runs finish — one at a time">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+          Add to queue
+        </button>
         <button id="btnGenerate" class="btn btn-secondary">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
           Preview JSON
@@ -540,6 +558,7 @@
         <span class="save-hint">Settings auto-save locally.</span>
       </div>
       <div id="errorBanner" class="error-banner hidden"></div>
+      <div id="queueNotice" class="queue-notice hidden"></div>
     </section>
 
     <!-- ===== JSON Preview ===== -->
@@ -577,6 +596,53 @@
         <button id="btnToggleLog" class="btn btn-ghost">Show live log</button>
       </div>
       <pre id="liveLog" class="code hidden" style="max-height:240px; overflow:auto;"></pre>
+    </section>
+
+    <!-- ===== Runs & Queue ===== -->
+    <section id="runsCard" class="card">
+      <div class="runs-header">
+        <h2 class="card-title">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+          Runs &amp; Queue
+        </h2>
+        <div class="runs-tools">
+          <button id="btnExportMetadata" class="btn btn-secondary btn-sm" disabled title="One row per selected run, in the format the Report tab expects">Export metadata.xlsx</button>
+          <button id="btnRunsRefresh" class="btn btn-ghost btn-sm">Refresh</button>
+        </div>
+      </div>
+      <p class="runs-hint">Runs keep going on the server if you close this page or lose your connection — come back any time to follow them and download the results. Queued runs start one after another. Time is measured from the first to the last article; tokens are the exact counts reported by the API (retries included).</p>
+      <div id="runsAwaiting" class="runs-awaiting hidden"></div>
+      <div id="runsEmpty" class="runs-empty">No runs yet. Use <strong>Send to Backend</strong> or <strong>Add to queue</strong>.</div>
+      <div class="table-scroll">
+        <table id="runsTable" class="runs-table hidden">
+          <thead>
+            <tr>
+              <th><input id="runsSelectAll" type="checkbox" title="Select all" /></th>
+              <th>Run</th>
+              <th>Model</th>
+              <th>Status</th>
+              <th>Progress</th>
+              <th>Time</th>
+              <th>Tokens in / out</th>
+              <th>Cost (est.)</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <details class="workspace-box">
+        <summary>Workspace code — open your runs on another computer</summary>
+        <p>Your runs are linked to this code, stored in this browser. To see them on another computer or browser, copy the code and paste it there. Treat it like a password: anyone with it can see and download these runs.</p>
+        <div class="workspace-row">
+          <code id="workspaceCode"></code>
+          <button id="btnCopyWorkspace" class="btn btn-ghost btn-sm" type="button">Copy</button>
+        </div>
+        <div class="workspace-row">
+          <input id="workspaceInput" type="text" placeholder="Paste a workspace code" autocomplete="off" />
+          <button id="btnUseWorkspace" class="btn btn-secondary btn-sm" type="button">Use this code</button>
+        </div>
+      </details>
     </section>
 
   </div><!-- /pane-screening -->
@@ -668,7 +734,13 @@
               <optgroup label="GPT-6 family (Reasoning, PDF-capable)">
                 <option value="gpt-6-astra">GPT-6 Astra</option>
                 <option value="gpt-6.1-sol">GPT-6.1 Sol</option>
+                <option value="gpt-6-sol">GPT-6 Sol</option>
                 <option value="gpt-6-luna">GPT-6 Luna</option>
+              </optgroup>
+              <optgroup label="GPT-5.6 family (Reasoning, PDF-capable)">
+                <option value="gpt-5.6-sol">GPT-5.6 Sol</option>
+                <option value="gpt-5.6-terra">GPT-5.6 Terra</option>
+                <option value="gpt-5.6-luna">GPT-5.6 Luna</option>
               </optgroup>
               <optgroup label="GPT-5 family (Reasoning, PDF-capable)">
                 <option value="gpt-5.5">GPT-5.5</option>

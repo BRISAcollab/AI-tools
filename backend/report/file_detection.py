@@ -13,7 +13,7 @@ from .utils import normalise_model_name
 
 # AI file:  YYYYMMDD - model - Xo teste - project.xlsx
 AI_FILE_PATTERN = re.compile(
-    r"^(\d{8})\s*-\s*(.+?)\s*-\s*(\d)[ºo°]\s*teste\s*-\s*(.+)\.xlsx$",
+    r"^(\d{8})\s*-\s*(.+?)\s*-\s*(\d+)[ºo°]\s*teste\s*-\s*(.+)\.xlsx$",
     re.IGNORECASE,
 )
 

@@ -16,7 +16,7 @@ from typing import Any, Dict, Optional
 
 import requests
 
-from .base import RateLimitError, SYSTEM_INSTRUCTION, parse_llm_json
+from .base import RateLimitError, SYSTEM_INSTRUCTION, LLMResponseError, make_usage, parse_with_usage
 
 _API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
@@ -97,6 +97,16 @@ def call_google(
         )
 
     data = r.json()
+    # Gemini reports thinking tokens separately from candidates; both are billed as output.
+    um = data.get("usageMetadata") or {}
+    thoughts = int(um.get("thoughtsTokenCount") or 0)
+    usage = make_usage(
+        input_tokens=um.get("promptTokenCount"),
+        cached_input_tokens=um.get("cachedContentTokenCount"),
+        output_tokens=int(um.get("candidatesTokenCount") or 0) + thoughts,
+        reasoning_tokens=thoughts,
+        model_version=data.get("modelVersion") or "",
+    )
     content: Optional[str] = None
     try:
         content = data["candidates"][0]["content"]["parts"][0]["text"].strip()
@@ -115,6 +125,6 @@ def call_google(
             pass
 
     if not content:
-        raise RuntimeError(f"Invalid Gemini response structure: {str(data)[:200]}")
+        raise LLMResponseError(f"Invalid Gemini response structure: {str(data)[:200]}", usage)
 
-    return parse_llm_json(content)
+    return parse_with_usage(content, usage)

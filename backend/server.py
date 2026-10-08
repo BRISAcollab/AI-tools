@@ -6,6 +6,7 @@ import threading
 import time
 import io
 import random
+import re
 import subprocess
 import tempfile
 import shutil
@@ -13,7 +14,7 @@ import concurrent.futures
 from pathlib import Path as _Path
 from typing import Dict, Any, List, Optional
 
-from fastapi import FastAPI, HTTPException, File, UploadFile
+from fastapi import FastAPI, HTTPException, File, UploadFile, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -21,7 +22,9 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 import requests
 
-from backend.providers import call_llm, RateLimitError, env_key_for
+from backend.providers import call_llm, RateLimitError, env_key_for, USAGE_KEYS, empty_usage, add_usage
+from backend import jobstore
+from backend.pricing import estimate_cost, PRICES_AS_OF
 
 
 load_dotenv()
@@ -48,9 +51,47 @@ class StartPayload(BaseModel):
     records: List[Dict[str, Any]]
     temperature: float | None = None
     params: Optional[Dict[str, Any]] = None
+    # Run management (all optional — older clients keep working unchanged)
+    owner: str = ""            # browser workspace token; scopes /api/jobs listings
+    name: str = ""             # run name, used for download filenames
+    queue: bool = False        # True → run after this owner's earlier queued runs finish
+    auto_name: bool = False    # True → name = "YYYYMMDD - model - Nº teste - project"
+    project: str = ""
+    run_date: str = ""         # YYYYMMDD from the client's local clock
 
 
 JOBS: Dict[str, Dict[str, Any]] = {}
+
+
+def _job_results(job_id: str, job: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Results of a TIAB job: in memory while running, from disk once finished."""
+    res = job.get("results")
+    return res if res is not None else jobstore.load_results(job_id)
+
+
+def _sum_usage(results: List[Dict[str, Any]], extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Job token totals = per-record usage (all attempts) + calls of abandoned records."""
+    acc = empty_usage()
+    for r in results:
+        add_usage(acc, r)
+    add_usage(acc, extra)
+    acc.pop("model_version", None)
+    return acc
+
+
+def _close_segment(job: Dict[str, Any], crashed: bool = False) -> None:
+    """Add the just-finished processing segment to active_seconds.
+
+    A run can span several segments (pause/resume, server restart); downtime
+    between segments is excluded. A segment ends at its last finished record.
+    """
+    seg = job.pop("segment_started_at", None)
+    if not seg:
+        return
+    last = job.get("last_result_at") or 0
+    # After a crash "now" is long after the process died: only count up to the last result.
+    end = last if last > seg else (seg if crashed else jobstore.now())
+    job["active_seconds"] = round((job.get("active_seconds") or 0) + max(0.0, end - seg), 3)
 
 # Rate limiting / concurrency / resilience knobs
 # Defaults tuned for the OpenAI Build tier (5 000 RPM / 1M TPM on GPT-6 Astra/Sol).
@@ -186,18 +227,54 @@ def build_prompt(synopsis: str, inc: List[str], exc: List[str], title: str, abst
 
 
 def worker(job_id: str):
+    """Run (or resume) one TIAB job to completion, persisting every result."""
     job = JOBS[job_id]
+    if job.get("_active"):
+        return  # a previous run of this job is still draining in-flight calls
+    job["_active"] = True
+    try:
+        _run_job(job_id, job)
+    except Exception as e:
+        job["status"] = "error"
+        job["error"] = f"Internal error: {e}"
+    finally:
+        job["_active"] = False
+        _close_segment(job)
+        if job.get("status") in {"done", "cancelled", "error"}:
+            job["finished_at"] = jobstore.now()
+            # Free memory: finished jobs are served from disk on demand.
+            job.pop("records", None)
+            job.pop("results", None)
+        jobstore.save_meta(job_id, job)
+
+
+def _run_job(job_id: str, job: Dict[str, Any]):
     provider = job.get("provider", "openai")
     api_key = job.get("api_key") or os.getenv(env_key_for(provider))
     if not api_key:
-        job["status"] = "error"
-        job["error"] = f"API key missing (provide api_key in request or set {env_key_for(provider)} env var)"
+        # Keys are never written to disk, so after a restart the run waits
+        # until the user supplies the key again (POST /api/jobs/{id}/resume).
+        job["status"] = "awaiting_key"
         return
+    if job.get("status") == "cancelled":
+        return
+    job["status"] = "running"
+    job["error"] = None
+    job.setdefault("started_at", jobstore.now())   # first TIAB request of the run
+    job["segment_started_at"] = jobstore.now()
+    jobstore.save_meta(job_id, job)
+
+    if "records" not in job:
+        job["records"] = jobstore.load_records(job_id)
     records = job["records"]
     total = len(records)
     job["total"] = total
-    job["processed"] = 0
-    results: List[Dict[str, Any]] = []
+    # Resume support: keep what is already on disk and skip those records.
+    results: List[Dict[str, Any]] = job.get("results") or jobstore.load_results(job_id)
+    job["results"] = results
+    job["processed"] = len(results)
+    done_idx = {r.get("_idx") for r in results}
+    job["usage"] = _sum_usage(results, job.get("usage_unrecorded"))
     model = job["model"]
     synopsis = job["study_synopsis"]
     inc = job["inclusion_criteria"]
@@ -276,15 +353,32 @@ def worker(job_id: str):
         out: Optional[Dict[str, Any]] = None
         error_log: List[str] = []
         attempts = 0
+        rec_usage = empty_usage()   # tokens of every billed attempt for this record
+        latency = 0.0               # seconds spent waiting on the API for this record
+
+        def _abandon():
+            # Cancelled mid-record: no result row, but the tokens were still billed.
+            with lock:
+                acc = job.setdefault("usage_unrecorded", empty_usage())
+                add_usage(acc, rec_usage)
+                add_usage(job["usage"], rec_usage)
+                acc.pop("model_version", None)
+                job["usage"].pop("model_version", None)
 
         for attempt in range(1, record_max_retries + 1):
             if job.get("status") == "cancelled":
+                _abandon()
                 return
             attempts = attempt
             try:
                 with adaptive:
-                    out = call_llm(provider, model, prompt, api_key, params=params,
-                                   max_retries=api_max_retries, base_backoff=api_base_backoff)
+                    t0 = time.time()
+                    try:
+                        out = call_llm(provider, model, prompt, api_key, params=params,
+                                       max_retries=api_max_retries, base_backoff=api_base_backoff)
+                    finally:
+                        latency += time.time() - t0
+                    add_usage(rec_usage, out.pop("_usage", None))
                     # Validate: decision must be one of the expected values
                     decision = str(out.get("decision", "")).strip().lower()
                     if decision not in {"include", "exclude", "maybe"}:
@@ -305,6 +399,7 @@ def worker(job_id: str):
                 time.sleep(min(wait + random.uniform(0, 0.5), 30.0))
 
             except Exception as e:
+                add_usage(rec_usage, getattr(e, "usage", None))  # unusable but billed answers
                 err_msg = str(e)
                 error_log.append(f"attempt {attempt}: {err_msg[:120]}")
                 out = None
@@ -343,11 +438,23 @@ def worker(job_id: str):
             "exclusion_evaluation": exc_eval,
             "_retries": attempts - 1,          # 0 = succeeded on first try
             "_error_log": error_log or None,   # None when no errors occurred
+            "_idx": idx,                       # input position (resume + output order)
+            **{k: rec_usage[k] for k in USAGE_KEYS},
+            "latency_s": round(latency, 3),
+            "model_version": rec_usage.get("model_version", ""),
+            "_t_done": round(time.time(), 3),
         }
         with lock:
+            jobstore.append_result(job_id, entry)
             results.append(entry)
             job["processed"] = len(results)
-            job["results"] = list(results)
+            job["last_result_at"] = entry["_t_done"]   # last TIAB finished
+            add_usage(job["usage"], rec_usage)
+            job["usage"].pop("model_version", None)
+            if rec_usage.get("model_version"):
+                versions = job.setdefault("model_versions", [])
+                if rec_usage["model_version"] not in versions:
+                    versions.append(rec_usage["model_version"])
 
     # Launch all records into a thread pool (pool size = ceiling, semaphore is the real gate)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_concurrency) as executor:
@@ -355,6 +462,8 @@ def worker(job_id: str):
         for idx, rec in enumerate(records, start=1):
             if job.get("status") == "cancelled":
                 break
+            if idx in done_idx:
+                continue
             futures.append(executor.submit(process_record, idx, rec))
         for f in concurrent.futures.as_completed(futures):
             if job.get("status") == "cancelled":
@@ -371,30 +480,118 @@ def worker(job_id: str):
         job["status"] = "done"
 
 
+# ── Sequential queue ─────────────────────────────────────────────────────────
+#
+# Each owner (browser workspace) has one "lane": a thread that runs that
+# owner's queued jobs one after another, oldest first. Different owners run
+# in parallel, so one user's long queue never blocks another user.
+
+_lanes: Dict[str, threading.Thread] = {}
+_lanes_lock = threading.Lock()
+_OWNER_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+RESUMABLE_STATUSES = {"awaiting_key", "cancelled", "error"}
+
+
+def _next_queued(owner: str) -> Optional[str]:
+    cands = [(j.get("queued_at") or 0, jid) for jid, j in JOBS.items()
+             if j.get("owner", "") == owner and j.get("status") == "queued"]
+    return min(cands)[1] if cands else None
+
+
+def _lane_loop(owner: str):
+    while True:
+        with _lanes_lock:
+            job_id = _next_queued(owner)
+            if job_id is None:
+                _lanes.pop(owner, None)
+                return
+            JOBS[job_id]["status"] = "running"  # claim it before releasing the lock
+        worker(job_id)
+
+
+def _kick_lane(owner: str):
+    with _lanes_lock:
+        t = _lanes.get(owner)
+        if t and t.is_alive():
+            return
+        t = threading.Thread(target=_lane_loop, args=(owner,), daemon=True)
+        _lanes[owner] = t
+        t.start()
+
+
+def _norm_key(s: str) -> str:
+    """Same normalisation as the Report tab (gpt-5.2 == gpt-5_2 == gpt 5 2)."""
+    return re.sub(r"[\s._-]+", "_", (s or "").strip().lower())
+
+
+def _clean_name(name: str) -> str:
+    name = re.sub(r'[\x00-\x1f/\\?%*:|"<>]', "_", name or "").strip()
+    return name[:200]
+
+
+def _auto_name(owner: str, model: str, project: str, run_date: str) -> str:
+    """'YYYYMMDD - model - Nº teste - project', N = next test number for this model+project."""
+    n = 1 + sum(1 for j in JOBS.values()
+                if j.get("owner", "") == owner
+                and _norm_key(j.get("model", "")) == _norm_key(model)
+                and _norm_key(j.get("project", "")) == _norm_key(project))
+    date = run_date if re.fullmatch(r"\d{8}", run_date or "") else time.strftime("%Y%m%d")
+    return f"{date} - {model} - {n}º teste - {project}"
+
+
+_jobs_lock = threading.Lock()
+
+
 @app.post("/api/start")
 def start_job(payload: StartPayload):
     if not payload.records:
         raise HTTPException(status_code=400, detail="empty records")
+    owner = payload.owner if _OWNER_RE.match(payload.owner or "") else ""
+    model = payload.model or "gpt-5"
+    project = _clean_name(payload.project)
     job_id = str(uuid.uuid4())
-    JOBS[job_id] = {
-        "status": "running",
-        "provider": payload.provider or "openai",
-        "model": payload.model or "gpt-5",
-        "api_key": payload.api_key,
-        "study_synopsis": payload.study_synopsis or "",
-        "inclusion_criteria": payload.inclusion_criteria or [],
-        "exclusion_criteria": payload.exclusion_criteria or [],
-        "filename": payload.filename,
-        "sheet": payload.sheet,
-        "records": payload.records,
-        "params": payload.params or {},
-        "processed": 0,
-        "total": len(payload.records),
-        "results": [],
-    }
-    th = threading.Thread(target=worker, args=(job_id,), daemon=True)
-    th.start()
-    return {"job_id": job_id}
+    created = jobstore.now()
+    with _jobs_lock:
+        if payload.auto_name and project:
+            name = _auto_name(owner, model, project, payload.run_date)
+        else:
+            name = _clean_name(payload.name) or _clean_name(_Path(payload.filename or "").stem) or f"run_{job_id[:8]}"
+        JOBS[job_id] = {
+            "status": "queued" if payload.queue else "running",
+            "provider": payload.provider or "openai",
+            "model": model,
+            "api_key": payload.api_key,
+            "study_synopsis": payload.study_synopsis or "",
+            "inclusion_criteria": payload.inclusion_criteria or [],
+            "exclusion_criteria": payload.exclusion_criteria or [],
+            "filename": payload.filename,
+            "sheet": payload.sheet,
+            "records": payload.records,
+            "params": payload.params or {},
+            "processed": 0,
+            "total": len(payload.records),
+            "results": [],
+            "owner": owner,
+            "name": name,
+            "project": project,
+            "queued": bool(payload.queue),
+            "created_at": created,
+            "queued_at": created,
+        }
+    job = JOBS[job_id]
+    try:
+        jobstore.save_records(job_id, payload.records)
+        if payload.queue:
+            job.pop("records", None)   # re-read from disk when the run starts
+    except Exception as e:
+        print(f"[jobstore] could not save records for job {job_id}: {e}")
+    jobstore.save_meta(job_id, job)
+
+    if payload.queue:
+        _kick_lane(owner)
+    else:
+        threading.Thread(target=worker, args=(job_id,), daemon=True).start()
+    return {"job_id": job_id, "name": name, "status": job["status"]}
 
 
 @app.post("/api/cancel/{job_id}")
@@ -403,7 +600,177 @@ def cancel(job_id: str):
     if not job:
         raise HTTPException(status_code=404, detail="job not found")
     job["status"] = "cancelled"
+    if not job.get("_active"):
+        job["finished_at"] = jobstore.now()
+    jobstore.save_meta(job_id, job)
     return {"status": "cancelled"}
+
+
+# ── Run management (list / resume / rename / delete) ────────────────────────
+
+class ResumePayload(BaseModel):
+    api_key: str | None = None
+
+
+class ResumeAwaitingPayload(BaseModel):
+    provider: str = "openai"
+    api_key: str
+
+
+class RenamePayload(BaseModel):
+    name: str
+
+
+def _owned_job(job_id: str, owner: str) -> Dict[str, Any]:
+    job = JOBS.get(job_id)
+    # Jobs created with an owner are only visible to that owner; job IDs are
+    # unguessable UUIDs, so owner-less jobs stay reachable by ID as before.
+    if not job or (job.get("owner") and job.get("owner") != owner):
+        raise HTTPException(status_code=404, detail="job not found")
+    return job
+
+
+def _run_timing(job: Dict[str, Any]) -> Dict[str, Any]:
+    """first TIAB request → last TIAB result, plus active time excluding pauses/restarts."""
+    active = job.get("active_seconds") or 0.0
+    seg = job.get("segment_started_at")
+    if seg and job.get("status") == "running":
+        active += max(0.0, jobstore.now() - seg)
+    first, last = job.get("started_at"), job.get("last_result_at")
+    return {
+        "first_request_at": first,
+        "last_result_at": last,
+        "wall_seconds": round(last - first, 1) if first and last else None,
+        "active_seconds": round(active, 1),
+    }
+
+
+def _job_summary(job_id: str, job: Dict[str, Any], queue_pos: Dict[str, int]) -> Dict[str, Any]:
+    params = job.get("params") or {}
+    usage = job.get("usage") or empty_usage()
+    return {
+        "id": job_id,
+        "name": job.get("name") or "",
+        "provider": job.get("provider"),
+        "model": job.get("model"),
+        "params": {k: params[k] for k in ("reasoning_effort", "verbosity", "temperature") if k in params},
+        "status": job.get("status"),
+        "processed": job.get("processed", 0),
+        "total": job.get("total", 0),
+        "queued": bool(job.get("queued")),
+        "queue_position": queue_pos.get(job_id),
+        "filename": job.get("filename"),
+        "created_at": job.get("created_at"),
+        "started_at": job.get("started_at"),
+        "finished_at": job.get("finished_at"),
+        "error": job.get("error"),
+        "stopping": bool(job.get("_active")) and job.get("status") == "cancelled",
+        "has_key": bool(job.get("api_key") or os.getenv(env_key_for(job.get("provider", "openai")))),
+        "timing": _run_timing(job),
+        "usage": {k: usage.get(k, 0) for k in USAGE_KEYS},
+        "cost": estimate_cost(job.get("model", ""), usage),
+        "model_versions": job.get("model_versions") or [],
+    }
+
+
+@app.get("/api/jobs")
+def list_jobs(x_owner: str = Header(default="")):
+    if not _OWNER_RE.match(x_owner or ""):
+        return {"jobs": []}
+    mine = [(jid, j) for jid, j in JOBS.items() if j.get("owner") == x_owner]
+    queued = sorted((j.get("queued_at") or 0, jid) for jid, j in mine if j.get("status") == "queued")
+    queue_pos = {jid: i + 1 for i, (_, jid) in enumerate(queued)}
+    mine.sort(key=lambda t: t[1].get("created_at") or 0, reverse=True)
+    return {"jobs": [_job_summary(jid, j, queue_pos) for jid, j in mine]}
+
+
+@app.post("/api/jobs/{job_id}/resume")
+def resume_job(job_id: str, payload: ResumePayload, x_owner: str = Header(default="")):
+    job = _owned_job(job_id, x_owner)
+    if job.get("_active"):
+        raise HTTPException(status_code=409, detail="This run is still stopping — try again in a few seconds.")
+    if job.get("status") not in RESUMABLE_STATUSES:
+        raise HTTPException(status_code=400, detail=f"Cannot resume a run with status '{job.get('status')}'.")
+    if payload.api_key:
+        job["api_key"] = payload.api_key.strip()
+    if not (job.get("api_key") or os.getenv(env_key_for(job.get("provider", "openai")))):
+        raise HTTPException(status_code=400, detail="API key required to resume this run.")
+    # Waiting-for-key runs keep their place; stopped/failed ones go to the end.
+    if job.get("status") != "awaiting_key":
+        job["queued_at"] = jobstore.now()
+    job["status"] = "queued"
+    job["error"] = None
+    job.pop("finished_at", None)
+    jobstore.save_meta(job_id, job)
+    _kick_lane(job.get("owner", ""))
+    return {"status": "queued"}
+
+
+@app.post("/api/jobs/resume-awaiting")
+def resume_awaiting(payload: ResumeAwaitingPayload, x_owner: str = Header(default="")):
+    """Supply the API key once for every run that paused after a server restart."""
+    if not _OWNER_RE.match(x_owner or ""):
+        raise HTTPException(status_code=400, detail="missing workspace")
+    key = (payload.api_key or "").strip()
+    if not key:
+        raise HTTPException(status_code=400, detail="API key required")
+    resumed = 0
+    for jid, j in JOBS.items():
+        if j.get("owner") == x_owner and j.get("status") == "awaiting_key" and j.get("provider") == payload.provider:
+            j["api_key"] = key
+            j["status"] = "queued"   # keeps its original queued_at → original order
+            jobstore.save_meta(jid, j)
+            resumed += 1
+    if resumed:
+        _kick_lane(x_owner)
+    return {"resumed": resumed}
+
+
+@app.patch("/api/jobs/{job_id}")
+def rename_job(job_id: str, payload: RenamePayload, x_owner: str = Header(default="")):
+    job = _owned_job(job_id, x_owner)
+    name = _clean_name(payload.name)
+    if not name:
+        raise HTTPException(status_code=400, detail="name cannot be empty")
+    job["name"] = name
+    jobstore.save_meta(job_id, job)
+    return {"name": name}
+
+
+@app.delete("/api/jobs/{job_id}")
+def delete_job(job_id: str, x_owner: str = Header(default="")):
+    job = _owned_job(job_id, x_owner)
+    if job.get("status") in {"running", "queued"} or job.get("_active"):
+        job["status"] = "cancelled"
+        jobstore.save_meta(job_id, job)
+        if job.get("_active"):
+            raise HTTPException(status_code=409, detail="Run is stopping — delete again in a few seconds.")
+    JOBS.pop(job_id, None)
+    jobstore.delete_job(job_id)
+    return {"deleted": job_id}
+
+
+@app.on_event("startup")
+def _recover_jobs():
+    """Reload persisted jobs; unfinished ones resume (or wait for their API key)."""
+    for jid, meta in jobstore.load_all_meta().items():
+        if meta.get("segment_started_at") or "usage" not in meta:
+            # Interrupted mid-run: rebuild exact totals from the results file.
+            results = jobstore.load_results(jid)
+            meta["usage"] = _sum_usage(results, meta.get("usage_unrecorded"))
+            done_times = [r.get("_t_done") for r in results if r.get("_t_done")]
+            if done_times:
+                meta["last_result_at"] = max(done_times)
+            _close_segment(meta, crashed=True)
+        if meta.get("status") in {"running", "queued"}:
+            meta.setdefault("queued_at", meta.get("created_at") or 0)
+            has_env_key = bool(os.getenv(env_key_for(meta.get("provider", "openai"))))
+            meta["status"] = "queued" if has_env_key else "awaiting_key"
+            meta["resumed_after_restart"] = True
+            jobstore.save_meta(jid, meta)
+        JOBS[jid] = meta
+    for owner in {j.get("owner", "") for j in JOBS.values() if j.get("status") == "queued"}:
+        _kick_lane(owner)
 
 @app.get("/api/status/{job_id}")
 def status(job_id: str):
@@ -470,7 +837,7 @@ def partial(job_id: str, since: int = 0, limit: int = 200):
     job = JOBS.get(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="job not found")
-    results = job.get("results") or []
+    results = _job_results(job_id, job)
     total = job.get("total", 0)
     processed = job.get("processed", 0)
     status = job.get("status")
@@ -506,7 +873,7 @@ def record_errors(job_id: str):
     job = JOBS.get(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="job not found")
-    results = job.get("results") or []
+    results = _job_results(job_id, job)
     problematic = []
     for r in results:
         retries = r.get("_retries", 0)
@@ -530,14 +897,135 @@ def record_errors(job_id: str):
     })
 
 
+def _download_headers(job_id: str, job: Dict[str, Any], prefix: str, ext: str) -> Dict[str, str]:
+    from urllib.parse import quote
+    name = job.get("name") or f"{prefix}_{job_id}"
+    ascii_name = name.encode("ascii", "replace").decode("ascii").replace("?", "_")
+    return {"Content-Disposition":
+            f"attachment; filename=\"{ascii_name}.{ext}\"; filename*=UTF-8''{quote(name)}.{ext}"}
+
+
+_AI_NAME_RE = re.compile(r"^(\d{8})\s*-\s*(.+?)\s*-\s*(\d+)[ºo°]\s*teste\s*-\s*(.+)$", re.IGNORECASE)
+
+
+def _fmt_hms(seconds: Optional[float]) -> str:
+    if seconds is None:
+        return ""
+    s = int(round(seconds))
+    return f"{s // 3600}:{(s % 3600) // 60:02d}:{s % 60:02d}"
+
+
+def _param_text(job: Dict[str, Any]) -> str:
+    p = job.get("params") or {}
+    parts = []
+    if p.get("reasoning_effort"):
+        parts.append(f"reasoning={p['reasoning_effort']}")
+    if p.get("verbosity"):
+        parts.append(f"verbosity={p['verbosity']}")
+    if "temperature" in p:
+        parts.append(f"temperature={p['temperature']}")
+    return "; ".join(parts)
+
+
+def _ts(t: Optional[float]) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)) if t else ""
+
+
+def _metadata_row(job: Dict[str, Any]) -> Dict[str, Any]:
+    """One row of the Report tab's metadata.xlsx, filled from measured values."""
+    m = _AI_NAME_RE.match(job.get("name") or "")
+    usage = job.get("usage") or empty_usage()
+    cost = estimate_cost(job.get("model", ""), usage)
+    timing = _run_timing(job)
+    return {
+        "project": m.group(4).strip() if m else (job.get("project") or ""),
+        "code": m.group(1) if m else time.strftime("%Y%m%d", time.localtime(job.get("created_at") or 0)),
+        "model": m.group(2).strip() if m else job.get("model", ""),
+        "parameter": _param_text(job),
+        "version": f"{m.group(3)}º teste" if m else "",
+        "time_ia": _fmt_hms(timing["active_seconds"]),
+        "time_human": "",
+        "tokens input": usage.get("input_tokens", 0),
+        "tokens_output": usage.get("output_tokens", 0),
+        "cost_input": cost["cost_input"],
+        "cost_output": cost["cost_output"],
+        "cost_total": cost["cost_total"],
+    }
+
+
+def _run_info_rows(job_id: str, job: Dict[str, Any]) -> List[tuple]:
+    usage = job.get("usage") or empty_usage()
+    cost = estimate_cost(job.get("model", ""), usage)
+    t = _run_timing(job)
+    n = job.get("processed") or 0
+    return [
+        ("run_name", job.get("name", "")),
+        ("job_id", job_id),
+        ("status", job.get("status", "")),
+        ("provider", job.get("provider", "")),
+        ("model", job.get("model", "")),
+        ("model_versions_reported_by_api", ", ".join(job.get("model_versions") or [])),
+        ("parameters", _param_text(job)),
+        ("source_file", job.get("filename", "")),
+        ("records_total", job.get("total", 0)),
+        ("records_screened", n),
+        ("first_tiab_request", _ts(t["first_request_at"])),
+        ("last_tiab_result", _ts(t["last_result_at"])),
+        ("wall_time (first→last)", _fmt_hms(t["wall_seconds"])),
+        ("active_time (excl. pauses/restarts)", _fmt_hms(t["active_seconds"])),
+        ("seconds_per_record", round(t["active_seconds"] / n, 3) if n else ""),
+        ("input_tokens", usage.get("input_tokens", 0)),
+        ("cached_input_tokens", usage.get("cached_input_tokens", 0)),
+        ("output_tokens (incl. reasoning)", usage.get("output_tokens", 0)),
+        ("reasoning_tokens", usage.get("reasoning_tokens", 0)),
+        ("api_calls (incl. retries)", usage.get("api_calls", 0)),
+        ("cost_input_usd (estimate)", cost["cost_input"]),
+        ("cost_output_usd (estimate)", cost["cost_output"]),
+        ("cost_total_usd (estimate)", cost["cost_total"]),
+        ("prices_as_of", PRICES_AS_OF),
+        ("token_source", "exact counts from each API response (usage), summed over all attempts"),
+    ]
+
+
+class MetadataPayload(BaseModel):
+    ids: List[str]
+
+
+@app.post("/api/jobs/metadata")
+def export_metadata(payload: MetadataPayload, x_owner: str = Header(default="")):
+    """metadata.xlsx for the Report tab: one row per selected run, measured values."""
+    from openpyxl import Workbook
+    rows = []
+    for jid in payload.ids:
+        job = _owned_job(jid, x_owner)
+        rows.append(_metadata_row(job))
+    if not rows:
+        raise HTTPException(status_code=400, detail="no runs selected")
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "metadata"
+    cols = list(rows[0].keys())
+    ws.append(cols)
+    for r in rows:
+        ws.append([r[c] for c in cols])
+    bio = io.BytesIO()
+    wb.save(bio)
+    return Response(
+        content=bio.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="metadata.xlsx"'},
+    )
+
+
 @app.get("/api/result/{job_id}")
-def result(job_id: str, format: str = "csv"):
+def result(job_id: str, format: str = "csv", partial: int = 0):
     job = JOBS.get(job_id)
     if not job:
-        raise HTTPException(status_code=404, detail="job nÃ£o encontrado")
-    if job.get("status") != "done":
-        raise HTTPException(status_code=400, detail="job nÃ£o finalizado")
-    rows = job.get("results", [])
+        raise HTTPException(status_code=404, detail="job not found")
+    if job.get("status") != "done" and not partial:
+        raise HTTPException(status_code=400, detail="job not finished")
+    # Input order, regardless of completion order or resumes
+    rows = sorted(_job_results(job_id, job), key=lambda r: r.get("_idx") or 0)
     if not rows:
         return JSONResponse({"rows": []})
     fieldnames = [
@@ -550,6 +1038,9 @@ def result(job_id: str, format: str = "csv"):
         "exclusion_evaluation",
         "_retries",
         "_error_log",
+        *USAGE_KEYS,
+        "latency_s",
+        "model_version",
     ]
 
     if (format or "").lower() == "xlsx":
@@ -558,6 +1049,13 @@ def result(job_id: str, format: str = "csv"):
         except Exception:
             raise HTTPException(status_code=500, detail="openpyxl not installed on server. Install with 'pip install openpyxl'.")
         wb = Workbook()
+        # Sheet 1 stays the per-record table (the Report tab reads the first sheet).
+        info = wb.create_sheet("run_info")
+        info.append(["field", "value"])
+        for k, v in _run_info_rows(job_id, job):
+            info.append([k, v])
+        info.column_dimensions["A"].width = 38
+        info.column_dimensions["B"].width = 60
         ws = wb.active
         ws.title = "triage"
         ws.append(fieldnames)
@@ -576,9 +1074,7 @@ def result(job_id: str, format: str = "csv"):
         return Response(
             content=data,
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            headers={
-                "Content-Disposition": f"attachment; filename=triage_{job_id}.xlsx"
-            },
+            headers=_download_headers(job_id, job, "triage", "xlsx"),
         )
     else:
         # CSV in memory
@@ -601,9 +1097,7 @@ def result(job_id: str, format: str = "csv"):
         return Response(
             content=data,
             media_type="text/csv; charset=utf-8",
-            headers={
-                "Content-Disposition": f"attachment; filename=triage_{job_id}.csv"
-            },
+            headers=_download_headers(job_id, job, "triage", "csv"),
         )
 
 
@@ -748,6 +1242,8 @@ def fulltext_worker(job_id: str):
         out: Optional[Dict[str, Any]] = None
         error_log: List[str] = []
         attempts = 0
+        rec_usage = empty_usage()
+        latency = 0.0
 
         for attempt in range(1, record_max_retries + 1):
             if job.get("status") == "cancelled":
@@ -755,13 +1251,18 @@ def fulltext_worker(job_id: str):
             attempts = attempt
             try:
                 with adaptive:
-                    out = call_llm(
-                        provider, model, prompt, api_key,
-                        params=params,
-                        max_retries=api_max_retries,
-                        base_backoff=api_base_backoff,
-                        pdf_bytes=pdf_bytes,
-                    )
+                    t0 = time.time()
+                    try:
+                        out = call_llm(
+                            provider, model, prompt, api_key,
+                            params=params,
+                            max_retries=api_max_retries,
+                            base_backoff=api_base_backoff,
+                            pdf_bytes=pdf_bytes,
+                        )
+                    finally:
+                        latency += time.time() - t0
+                    add_usage(rec_usage, out.pop("_usage", None))
                     decision = str(out.get("decision", "")).strip().lower()
                     if decision not in {"include", "exclude", "maybe"}:
                         raise ValueError(f"Unexpected decision value: {decision!r}")
@@ -776,6 +1277,7 @@ def fulltext_worker(job_id: str):
                 time.sleep(min(wait + random.uniform(0, 0.5), 30.0))
 
             except Exception as e:
+                add_usage(rec_usage, getattr(e, "usage", None))
                 error_log.append(f"attempt {attempt}: {str(e)[:120]}")
                 out = None
                 if attempt < record_max_retries:
@@ -816,6 +1318,9 @@ def fulltext_worker(job_id: str):
             "exclusion_evaluation": exc_eval,
             "_retries": attempts - 1,
             "_error_log": error_log or None,
+            **{k: rec_usage[k] for k in USAGE_KEYS},
+            "latency_s": round(latency, 3),
+            "model_version": rec_usage.get("model_version", ""),
         }
         with lock:
             results.append(entry)
@@ -1002,6 +1507,9 @@ def fulltext_result(job_id: str, format: str = "xlsx"):
         "exclusion_evaluation",
         "_retries",
         "_error_log",
+        *USAGE_KEYS,
+        "latency_s",
+        "model_version",
     ]
 
     if (format or "").lower() == "xlsx":

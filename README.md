@@ -76,7 +76,7 @@ source .venv/bin/activate
 ### Step 6 — Start the Web App
 
 ```powershell
-.\.venv\Scripts\python.exe -m uvicorn scripts.backend:app --reload --port 8000
+.\.venv\Scripts\python.exe -m uvicorn backend.server:app --reload --port 8000
 ```
 
 Open **http://localhost:8000** in your browser. Everything else is done through the interface.
@@ -86,7 +86,7 @@ Open **http://localhost:8000** in your browser. Everything else is done through 
 ```powershell
 cd "C:\path\to\AI-tools"
 .\.venv\Scripts\Activate.ps1
-.\.venv\Scripts\python.exe -m uvicorn scripts.backend:app --reload --port 8000
+.\.venv\Scripts\python.exe -m uvicorn backend.server:app --reload --port 8000
 ```
 
 ---
@@ -97,11 +97,27 @@ cd "C:\path\to\AI-tools"
 
 The **Screening** tab runs AI-assisted title/abstract screening.
 
-1. **Configuration** — select a model (GPT-5, GPT-4.1, GPT-4o families) and enter your OpenAI API key.
+1. **Configuration** — pick a provider and model (OpenAI GPT-6 / GPT-5.x / GPT-4.x, Anthropic Claude, Google Gemini) and enter the API key. The reasoning-effort menu only offers the levels the chosen model accepts.
 2. **Study Context** — write your PICO synopsis and add inclusion/exclusion criteria (one per line, press Enter to add).
 3. **Spreadsheet** — drag and drop your TIAB file (`.xlsx`, `.xls`, or `.csv`). It must have `title` and `abstract` columns. A preview of the first 5 rows is shown.
-4. **Send to Backend** — starts the job. A real-time progress bar shows how many articles have been processed and current concurrency.
-5. **Download** — when complete, download the result as **CSV** or **XLSX**. The file contains `screening_decision` (`include`/`exclude`/`maybe`) and `screening_reason` for each article.
+4. **Send to Backend** starts the run now. **Add to queue** schedules it to start after your earlier queued runs finish — change the model or settings and click again to queue more (e.g. three models, or the same model twice for test–retest). Runs execute one after another, never in parallel.
+5. **Runs & Queue** — every run is listed with status, progress, time, tokens and estimated cost. Download **CSV/XLSX** (partial downloads are available while running or after stopping), **Stop**, **Resume**, **Rename** or **Delete** a run, and **Export metadata.xlsx** for the Report tab.
+
+The result file contains `screening_decision` (`include`/`exclude`/`maybe`) and `screening_reason` per article, plus per-article `input_tokens`, `cached_input_tokens`, `output_tokens`, `reasoning_tokens`, `api_calls`, `latency_s` and `model_version`. The XLSX also has a **`run_info`** sheet with the run's timing, token totals and cost estimate.
+
+#### Runs survive closing the page and server restarts
+
+- A run executes on the server, so closing the tab, losing the connection or turning off your computer does not stop it. Reopen the site later to follow it and download the results.
+- Each article's result is written to disk as soon as it is finished. If the server restarts (redeploy, crash), unfinished runs **continue from the first unfinished article** — nothing is screened twice.
+- **API keys are never written to disk.** After a server restart, a run shows **Needs API key**: enter the key in Configuration and click **Resume all** (if the server has the provider's key set as an environment variable, e.g. `OPENAI_API_KEY`, runs resume automatically).
+- Runs are tied to a **workspace code** stored in your browser (see the bottom of the Runs panel). Copy it to another computer to see the same runs there. Treat it like a password.
+- In production, set `DATA_DIR` to a persistent volume (see Environment Variables) — otherwise the container filesystem, and the saved runs with it, is wiped on every redeploy.
+
+#### Time and tokens
+
+- **Time** is measured from the first article sent to the last article finished. *Active time* excludes pauses and server downtime; *first → last* is the wall-clock span. `time_ia` in the exported metadata uses active time.
+- **Tokens** are the exact counts returned by the provider in every API response (OpenAI `usage`, Anthropic `usage`, Gemini `usageMetadata`), summed over all attempts — failed attempts whose answer was billed but unusable are included. Reasoning/thinking tokens are part of output tokens. The only tokens that cannot be recovered are those of calls in flight at the exact moment the server crashes.
+- **Cost** is an estimate: tokens × standard API prices in `backend/pricing.py` (dated; update it when prices change). Batch/Flex discounts and cached-input rates are not applied unless the API reports cached tokens.
 
 Settings (model, API key, PICO, criteria) are saved automatically in the browser.
 
@@ -117,7 +133,7 @@ Use the **Screening** tab to screen your TIAB spreadsheet. Download the result.
 
 #### Step 2 — Rename the AI result file
 
-Rename the downloaded file to follow the convention:
+With **Add to queue** and the *Report format* option ticked (default), runs are already named this way — the output filename is used as the project and the test number is counted automatically. Otherwise, rename the downloaded file to follow the convention:
 
 ```
 YYYYMMDD - model - 1º teste - project.xlsx
@@ -146,7 +162,7 @@ The `decision` column must contain `include`, `exclude`, or `maybe`.
 
 #### Step 4 — Create metadata.xlsx
 
-Create a file named `metadata.xlsx` with one row per AI execution:
+In **Runs & Queue**, tick the runs and click **Export metadata.xlsx** — `time_ia`, tokens and costs are filled from the measured values; only `time_human` is left for you. Or create it by hand, one row per AI execution:
 
 | Column | Example | Description |
 |--------|---------|-------------|
@@ -157,7 +173,7 @@ Create a file named `metadata.xlsx` with one row per AI execution:
 | `version` | `1º teste` | `1º teste` or `2º teste` |
 | `time_ia` | `0:04:32` | AI execution time (H:MM:SS) |
 | `time_human` | `2:00:00` | Human TIAB time: 1 min/record × 2 reviewers |
-| `tokens input` | `152340` | Input tokens (from OpenAI dashboard) |
+| `tokens input` | `152340` | Input tokens (exported automatically, or from the provider dashboard) |
 | `tokens_output` | `28450` | Output tokens |
 | `cost_input` | `0.023` | Input cost (USD) |
 | `cost_output` | `0.114` | Output cost (USD) |
@@ -337,6 +353,8 @@ Requires: `readxl`, `ggplot2`, `dplyr`, `tidyr`, `scales`, `ggrepel`, `fmsb`.
 | `AIUP_AFTER` | `5` | Successes before adding +1 worker |
 | `OPENAI_MAX_RETRIES` | `5` | Max retries per API call |
 | `OPENAI_BASE_BACKOFF` | `1.0` | Base exponential backoff (seconds) |
+| `DATA_DIR` | `./data` | Where runs are persisted. **On Railway, mount a Volume and point this at it** (e.g. `/data`) |
+| `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GOOGLE_API_KEY` | — | Optional server-side keys: used when the browser sends none, and let runs resume automatically after a restart |
 
 ---
 

@@ -6,13 +6,18 @@ Supported providers:
   "anthropic" → Anthropic (Claude families)
   "google"    → Google (Gemini families)
 """
-from .base import RateLimitError, SYSTEM_INSTRUCTION, parse_llm_json
+from .base import (RateLimitError, LLMResponseError, SYSTEM_INSTRUCTION, parse_llm_json,
+                   USAGE_KEYS, empty_usage, add_usage)
 from .openai_provider import call_openai
 from .anthropic_provider import call_anthropic
 from .google_provider import call_google
 
 __all__ = [
     "RateLimitError",
+    "LLMResponseError",
+    "USAGE_KEYS",
+    "empty_usage",
+    "add_usage",
     "SYSTEM_INSTRUCTION",
     "parse_llm_json",
     "call_openai",

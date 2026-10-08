@@ -14,10 +14,25 @@ from typing import Any, Dict, Optional
 
 import requests
 
-from .base import RateLimitError, SYSTEM_INSTRUCTION, parse_llm_json
+from .base import RateLimitError, SYSTEM_INSTRUCTION, LLMResponseError, make_usage, parse_with_usage
 
 # Reasoning families served by the Responses API (reasoning.effort / text.verbosity)
 _REASONING_PREFIXES = ("gpt-5", "gpt-6")
+
+
+def _openai_usage(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Token usage from a Responses (input_/output_tokens) or Chat Completions
+    (prompt_/completion_tokens) payload. Reasoning tokens are part of output."""
+    u = (data.get("response") or data).get("usage") or data.get("usage") or {}
+    in_det = u.get("input_tokens_details") or u.get("prompt_tokens_details") or {}
+    out_det = u.get("output_tokens_details") or u.get("completion_tokens_details") or {}
+    return make_usage(
+        input_tokens=u.get("input_tokens", u.get("prompt_tokens")),
+        cached_input_tokens=in_det.get("cached_tokens"),
+        output_tokens=u.get("output_tokens", u.get("completion_tokens")),
+        reasoning_tokens=out_det.get("reasoning_tokens"),
+        model_version=(data.get("response") or data).get("model") or "",
+    )
 
 
 def call_openai(
@@ -124,6 +139,7 @@ def call_openai(
         )
 
     data = r.json()
+    usage = _openai_usage(data)
     content: Optional[str] = None
 
     if is_reasoning:
@@ -176,6 +192,8 @@ def call_openai(
                 q.extend(node)
 
     if not content:
-        raise RuntimeError(f"Invalid OpenAI response structure (keys={list(data.keys())[:10]})")
+        status = (data.get("response") or data).get("status")
+        raise LLMResponseError(
+            f"Invalid OpenAI response structure (status={status}, keys={list(data.keys())[:10]})", usage)
 
-    return parse_llm_json(content)
+    return parse_with_usage(content, usage)

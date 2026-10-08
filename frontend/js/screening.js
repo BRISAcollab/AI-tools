@@ -367,6 +367,7 @@ function validateAndPreview() {
   });
   previewWrap.classList.remove("hidden");
   document.getElementById("btnSend").disabled = !(hasTitle && hasAbstract);
+  const btnQ = document.getElementById("btnQueue"); if (btnQ) btnQ.disabled = !(hasTitle && hasAbstract);
   if (state.filename) {
     const sizePart = (fileMeta.textContent.match(/•\s[\d.]+\sMB/) || [""])[0];
     fileMeta.textContent = sizePart
@@ -430,8 +431,11 @@ function buildPayload() {
 
   Object.assign(params, getAdvancedParams());
 
+  const outName = (document.getElementById("outputFilename")?.value || "").trim();
   return {
     provider, model, api_key,
+    owner: getWorkspaceCode(),
+    name: outName,
     study_synopsis: synopsis,
     inclusion_criteria: inclusionArr,
     exclusion_criteria: exclusionArr,
@@ -499,6 +503,7 @@ document.getElementById("btnSend").addEventListener("click", async () => {
     }
     const data = await resp.json(); showProgress(data.job_id);
     btn.innerHTML = prevHTML; btn.disabled = false;
+    if (typeof refreshRuns === "function") refreshRuns();
   } catch (e) { showError(e.message || String(e)); document.getElementById("btnSend").disabled = false; }
 });
 
@@ -514,6 +519,7 @@ document.getElementById("btnClear").addEventListener("click", () => {
   previewWrap.classList.add("hidden");
   document.getElementById("payloadCard").classList.add("hidden");
   document.getElementById("btnSend").disabled = true;
+  const btnQ = document.getElementById("btnQueue"); if (btnQ) btnQ.disabled = true;
   lastPayload = null;
 });
 
