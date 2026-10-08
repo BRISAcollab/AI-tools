@@ -58,6 +58,7 @@ class StartPayload(BaseModel):
     auto_name: bool = False    # True → name = "YYYYMMDD - model - Nº teste - project"
     project: str = ""
     run_date: str = ""         # YYYYMMDD from the client's local clock
+    tz_offset_min: Optional[int] = None  # client's UTC offset in minutes (e.g. -180 for Brasília)
 
 
 JOBS: Dict[str, Dict[str, Any]] = {}
@@ -529,12 +530,28 @@ def _clean_name(name: str) -> str:
     return name[:200]
 
 
+_HUMAN_SUFFIX_RE = re.compile(r"\s*-\s*(TIAB|Fulltext|Listfinal)\s*$", re.IGNORECASE)
+
+
+def _project_name(raw: str) -> str:
+    """Project as the Report expects it: 'Minocycline - TIAB' → 'Minocycline'.
+
+    The output filename defaults to the uploaded spreadsheet's name, which for
+    the human file is 'Project - TIAB'; keeping the suffix would make the
+    Report treat the run as a different project.
+    """
+    name = _clean_name(raw)
+    name = re.sub(r"\.(xlsx|xls|csv)$", "", name, flags=re.IGNORECASE)
+    return _HUMAN_SUFFIX_RE.sub("", name).strip() or name
+
+
 def _auto_name(owner: str, model: str, project: str, run_date: str) -> str:
     """'YYYYMMDD - model - Nº teste - project', N = next test number for this model+project."""
     n = 1 + sum(1 for j in JOBS.values()
                 if j.get("owner", "") == owner
                 and _norm_key(j.get("model", "")) == _norm_key(model)
-                and _norm_key(j.get("project", "")) == _norm_key(project))
+                # older runs may still carry the ' - TIAB' suffix in their project
+                and _norm_key(_project_name(j.get("project", ""))) == _norm_key(project))
     date = run_date if re.fullmatch(r"\d{8}", run_date or "") else time.strftime("%Y%m%d")
     return f"{date} - {model} - {n}º teste - {project}"
 
@@ -548,7 +565,7 @@ def start_job(payload: StartPayload):
         raise HTTPException(status_code=400, detail="empty records")
     owner = payload.owner if _OWNER_RE.match(payload.owner or "") else ""
     model = payload.model or "gpt-5"
-    project = _clean_name(payload.project)
+    project = _project_name(payload.project)
     job_id = str(uuid.uuid4())
     created = jobstore.now()
     with _jobs_lock:
@@ -574,6 +591,8 @@ def start_job(payload: StartPayload):
             "owner": owner,
             "name": name,
             "project": project,
+            "tz_offset_min": payload.tz_offset_min if isinstance(payload.tz_offset_min, int)
+                             and -900 <= payload.tz_offset_min <= 900 else None,
             "queued": bool(payload.queue),
             "created_at": created,
             "queued_at": created,
@@ -927,8 +946,14 @@ def _param_text(job: Dict[str, Any]) -> str:
     return "; ".join(parts)
 
 
-def _ts(t: Optional[float]) -> str:
-    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)) if t else ""
+def _ts(t: Optional[float], offset_min: Optional[int] = None) -> str:
+    """Timestamp in the client's timezone when known, always labelled (e.g. 'UTC-03:00')."""
+    if not t:
+        return ""
+    off = offset_min or 0
+    sign = "+" if off >= 0 else "-"
+    label = f"UTC{sign}{abs(off) // 60:02d}:{abs(off) % 60:02d}"
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(t + off * 60)) + f" ({label})"
 
 
 def _metadata_row(job: Dict[str, Any]) -> Dict[str, Any]:
@@ -939,7 +964,8 @@ def _metadata_row(job: Dict[str, Any]) -> Dict[str, Any]:
     timing = _run_timing(job)
     return {
         "project": m.group(4).strip() if m else (job.get("project") or ""),
-        "code": m.group(1) if m else time.strftime("%Y%m%d", time.localtime(job.get("created_at") or 0)),
+        "code": m.group(1) if m else time.strftime(
+            "%Y%m%d", time.gmtime((job.get("created_at") or 0) + (job.get("tz_offset_min") or 0) * 60)),
         "model": m.group(2).strip() if m else job.get("model", ""),
         "parameter": _param_text(job),
         "version": f"{m.group(3)}º teste" if m else "",
@@ -953,7 +979,15 @@ def _metadata_row(job: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _run_info_rows(job_id: str, job: Dict[str, Any]) -> List[tuple]:
+def _median_latency(rows: Optional[List[Dict[str, Any]]]):
+    lat = sorted(float(r["latency_s"]) for r in (rows or []) if r.get("latency_s") is not None)
+    if not lat:
+        return ""
+    mid = len(lat) // 2
+    return round(lat[mid] if len(lat) % 2 else (lat[mid - 1] + lat[mid]) / 2, 2)
+
+
+def _run_info_rows(job_id: str, job: Dict[str, Any], rows: Optional[List[Dict[str, Any]]] = None) -> List[tuple]:
     usage = job.get("usage") or empty_usage()
     cost = estimate_cost(job.get("model", ""), usage)
     t = _run_timing(job)
@@ -969,11 +1003,13 @@ def _run_info_rows(job_id: str, job: Dict[str, Any]) -> List[tuple]:
         ("source_file", job.get("filename", "")),
         ("records_total", job.get("total", 0)),
         ("records_screened", n),
-        ("first_tiab_request", _ts(t["first_request_at"])),
-        ("last_tiab_result", _ts(t["last_result_at"])),
+        ("first_tiab_request", _ts(t["first_request_at"], job.get("tz_offset_min"))),
+        ("last_tiab_result", _ts(t["last_result_at"], job.get("tz_offset_min"))),
         ("wall_time (first→last)", _fmt_hms(t["wall_seconds"])),
         ("active_time (excl. pauses/restarts)", _fmt_hms(t["active_seconds"])),
-        ("seconds_per_record", round(t["active_seconds"] / n, 3) if n else ""),
+        # Articles run in parallel, so throughput ≠ time per article.
+        ("articles_per_minute (throughput)", round(n / (t["active_seconds"] / 60), 1) if n and t["active_seconds"] else ""),
+        ("median_api_latency_per_article_s", _median_latency(rows)),
         ("input_tokens", usage.get("input_tokens", 0)),
         ("cached_input_tokens", usage.get("cached_input_tokens", 0)),
         ("output_tokens (incl. reasoning)", usage.get("output_tokens", 0)),
@@ -1052,7 +1088,7 @@ def result(job_id: str, format: str = "csv", partial: int = 0):
         # Sheet 1 stays the per-record table (the Report tab reads the first sheet).
         info = wb.create_sheet("run_info")
         info.append(["field", "value"])
-        for k, v in _run_info_rows(job_id, job):
+        for k, v in _run_info_rows(job_id, job, rows):
             info.append([k, v])
         info.column_dimensions["A"].width = 38
         info.column_dimensions["B"].width = 60

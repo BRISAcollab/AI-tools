@@ -147,7 +147,7 @@ function renderRunRow(j) {
     `Last article finished: ${fmtClock(t.last_result_at)}`,
     `First → last: ${fmtDuration(t.wall_seconds)}`,
     `Active time (excluding pauses/restarts): ${fmtDuration(t.active_seconds)}`,
-    j.processed ? `Per article: ${(t.active_seconds / j.processed).toFixed(2)} s` : "",
+    j.processed && t.active_seconds ? `Throughput: ${(j.processed / (t.active_seconds / 60)).toFixed(0)} articles/min (articles run in parallel)` : "",
   ].filter(Boolean).join("\n");
   const tokTitle = [
     `Input: ${fmtInt(u.input_tokens)} (cached: ${fmtInt(u.cached_input_tokens)})`,

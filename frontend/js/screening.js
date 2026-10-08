@@ -440,6 +440,7 @@ function buildPayload() {
     provider, model, api_key,
     owner: getWorkspaceCode(),
     name: outName,
+    tz_offset_min: -new Date().getTimezoneOffset(),   // e.g. -180 in Brasília (UTC-3)
     study_synopsis: synopsis,
     inclusion_criteria: inclusionArr,
     exclusion_criteria: exclusionArr,

@@ -15,15 +15,15 @@
         document.documentElement.setAttribute('data-theme','dark');
     })();
   </script>
-  <link rel="stylesheet" href="css/style.css?v=20261008" />
+  <link rel="stylesheet" href="css/style.css?v=20261008b" />
   <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js" defer
     onerror="(function(){var s=document.createElement('script');s.src='https://unpkg.com/xlsx@0.18.5/dist/xlsx.full.min.js';s.defer=true;document.head.appendChild(s);}())"></script>
-  <script src="js/utils.js?v=20261008" defer></script>
-  <script src="js/screening.js?v=20261008" defer></script>
-  <script src="js/fulltext.js?v=20261008" defer></script>
-  <script src="js/runs.js?v=20261008" defer></script>
-  <script src="js/report.js?v=20261008" defer></script>
-  <script src="js/app.js?v=20261008" defer></script>
+  <script src="js/utils.js?v=20261008b" defer></script>
+  <script src="js/screening.js?v=20261008b" defer></script>
+  <script src="js/fulltext.js?v=20261008b" defer></script>
+  <script src="js/runs.js?v=20261008b" defer></script>
+  <script src="js/report.js?v=20261008b" defer></script>
+  <script src="js/app.js?v=20261008b" defer></script>
 </head>
 <body>
 
@@ -509,7 +509,7 @@
         </label>
         <label class="checkbox-field">
           <input id="autoNameRuns" type="checkbox" checked />
-          <span>Name queued runs in the Report format — <code>YYYYMMDD - model - Nº teste - project</code>, using the output filename as the project and numbering tests automatically.</span>
+          <span>Name queued runs in the Report format — <code>YYYYMMDD - model - Nº teste - project</code>, using the output filename as the project (a trailing <code>- TIAB</code> is dropped) and numbering tests automatically.</span>
         </label>
       </div>
 
