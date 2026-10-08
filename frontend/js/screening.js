@@ -15,7 +15,7 @@ function clearError() {
 
 // ── Model helpers ─────────────────────────────────────────────────────────────
 
-function isReasoningModel(model) { return /^gpt-5/.test(model || ""); }
+function isReasoningModel(model) { return isOpenAIReasoningModel(model); }
 function isChatModel(model)      { return /^(gpt-4\.1|gpt-4o|gpt-3\.5)/.test(model || ""); }
 
 function toggleParamGroups() {
@@ -23,6 +23,7 @@ function toggleParamGroups() {
   const r = document.getElementById("paramsReasoning");
   const c = document.getElementById("paramsChat");
   if (!r || !c) return;
+  syncReasoningEffortOptions(document.getElementById("reasoningEffort"), model, "reasoningEffort");
   if (isReasoningModel(model))      { r.classList.remove("hidden"); c.classList.add("hidden"); }
   else if (isChatModel(model))      { c.classList.remove("hidden"); r.classList.add("hidden"); }
   else                              { r.classList.add("hidden");    c.classList.add("hidden"); }
@@ -50,7 +51,7 @@ function validateParamsOrWarn() {
 function addParamTooltips() {
   const tips = {
     verbosity:        "Controls the level of detail in the response.\nlow: concise • medium: balanced (recommended) • high: very detailed.",
-    reasoningEffort:  "Controls how much the model \"thinks\" before answering.\nminimal: fastest • low/medium: good balance (recommended) • high: most thorough but slower.",
+    reasoningEffort:  "Controls how much the model \"thinks\" before answering.\nnone/minimal: fastest • low/medium: good balance (recommended) • high/xhigh/max: most thorough but slower and costlier.\nAvailable levels depend on the model.",
     temperature:      "Controls randomness: 0 = deterministic, 2 = very creative. Recommended: 0.2–0.8.",
   };
   Object.entries(tips).forEach(([id, text]) => {
@@ -96,13 +97,13 @@ function updateProviderUI() {
 // ── Tier presets & advanced settings ─────────────────────────────────────────
 
 const TIER_PRESETS = {
+  // Build: 5k RPM / 1M TPM · Launch: 10k RPM / 4M TPM · Grow: 15k RPM / 40M TPM (GPT-6 Astra/Sol;
+  // Luna is higher). TPM is the usual bottleneck, so presets stay well below the RPM ceiling.
   openai: {
-    free: { concurrent: 2,  concurrent_max: 4,   concurrent_min: 1, record_retries: 3, aiup_after: 10, max_retries: 5, base_backoff: 2.0 },
-    "1":  { concurrent: 5,  concurrent_max: 10,  concurrent_min: 1, record_retries: 3, aiup_after: 8,  max_retries: 5, base_backoff: 1.5 },
-    "2":  { concurrent: 10, concurrent_max: 20,  concurrent_min: 2, record_retries: 3, aiup_after: 6,  max_retries: 5, base_backoff: 1.0 },
-    "3":  { concurrent: 20, concurrent_max: 40,  concurrent_min: 2, record_retries: 3, aiup_after: 5,  max_retries: 5, base_backoff: 1.0 },
-    "4":  { concurrent: 30, concurrent_max: 60,  concurrent_min: 3, record_retries: 3, aiup_after: 4,  max_retries: 5, base_backoff: 0.5 },
-    "5":  { concurrent: 50, concurrent_max: 100, concurrent_min: 5, record_retries: 3, aiup_after: 3,  max_retries: 5, base_backoff: 0.5 },
+    free:   { concurrent: 2,  concurrent_max: 4,   concurrent_min: 1, record_retries: 3, aiup_after: 10, max_retries: 5, base_backoff: 2.0 },
+    build:  { concurrent: 20, concurrent_max: 40,  concurrent_min: 2, record_retries: 3, aiup_after: 5,  max_retries: 5, base_backoff: 1.0 },
+    launch: { concurrent: 40, concurrent_max: 80,  concurrent_min: 4, record_retries: 3, aiup_after: 4,  max_retries: 5, base_backoff: 0.5 },
+    grow:   { concurrent: 50, concurrent_max: 100, concurrent_min: 5, record_retries: 3, aiup_after: 3,  max_retries: 5, base_backoff: 0.5 },
   },
   anthropic: {
     "1":        { concurrent: 3,  concurrent_max: 5,   concurrent_min: 1, record_retries: 3, aiup_after: 10, max_retries: 5, base_backoff: 2.0 },
@@ -129,10 +130,16 @@ function initAdvancedSettings() {
 
   const tierSel = document.getElementById("tierSelect");
   if (tierSel) {
-    const savedTier = localStorage.getItem("tierSelect");
+    // OpenAI replaced numbered tiers (1–5) with Build / Launch / Grow; map old saved values.
+    const LEGACY_OPENAI_TIERS = { "1": "build", "2": "build", "3": "launch", "4": "launch", "5": "grow" };
+    let savedTier = localStorage.getItem("tierSelect");
+    if (savedTier && LEGACY_OPENAI_TIERS[savedTier]) {
+      savedTier = LEGACY_OPENAI_TIERS[savedTier];
+      localStorage.setItem("tierSelect", savedTier);
+    }
     if (savedTier) tierSel.value = savedTier;
     const hasAny = advIds.some(id => localStorage.getItem(id) != null);
-    if (!hasAny) applyTierPreset("openai", tierSel.value || "3");
+    if (!hasAny) applyTierPreset("openai", tierSel.value || "build");
     tierSel.addEventListener("change", () => {
       localStorage.setItem("tierSelect", tierSel.value);
       applyTierPreset("openai", tierSel.value);

@@ -24,7 +24,7 @@ function ftClearError() {
   const b = document.getElementById("ftErrorBanner");
   if (b) { b.textContent = ""; b.classList.add("hidden"); }
 }
-function ftIsReasoningModel(model) { return /^gpt-5/.test(model || ""); }
+function ftIsReasoningModel(model) { return isOpenAIReasoningModel(model); }
 function ftIsChatModel(model)      { return /^(gpt-4\.1|gpt-4o|gpt-3\.5)/.test(model || ""); }
 
 function ftHumanSize(bytes) {
@@ -67,6 +67,7 @@ function ftToggleParamGroups() {
   const r = document.getElementById("ftParamsReasoning");
   const c = document.getElementById("ftParamsChat");
   if (!r || !c) return;
+  syncReasoningEffortOptions(document.getElementById("ftReasoningEffort"), model, "ft_ftReasoningEffort");
   if (ftIsReasoningModel(model))      { r.classList.remove("hidden"); c.classList.add("hidden"); }
   else if (ftIsChatModel(model))      { c.classList.remove("hidden"); r.classList.add("hidden"); }
   else                                { r.classList.add("hidden");    c.classList.add("hidden"); }

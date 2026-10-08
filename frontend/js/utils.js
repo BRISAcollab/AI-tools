@@ -89,3 +89,36 @@ function inferColumns(rows) {
   }
   return { cols: rawCols, rows };
 }
+
+// ── OpenAI reasoning models ───────────────────────────────────────────────────
+
+// Reasoning-effort levels accepted by each model (Responses API `reasoning.effort`).
+// Models not listed here use the GPT-5 default set.
+const REASONING_EFFORTS_DEFAULT = ["minimal", "low", "medium", "high"];
+const REASONING_EFFORTS_BY_MODEL = {
+  "gpt-6-astra": ["low", "medium", "high", "xhigh", "max"],
+  "gpt-6.1-sol": ["low", "medium", "high", "xhigh", "max"],
+  "gpt-6-luna":  ["none", "low", "medium", "high", "xhigh", "max"],
+};
+const REASONING_EFFORT_LABELS = {
+  none: "None", minimal: "Minimal", low: "Low", medium: "Medium",
+  high: "High", xhigh: "Extra high", max: "Max",
+};
+
+function isOpenAIReasoningModel(model) { return /^gpt-[56]/.test(model || ""); }
+
+// Rebuild a reasoning-effort <select> with the levels the model supports,
+// keeping the current (or saved) choice when still valid, else "medium".
+function syncReasoningEffortOptions(selectEl, model, storageKey) {
+  if (!selectEl) return;
+  const levels = REASONING_EFFORTS_BY_MODEL[model] || REASONING_EFFORTS_DEFAULT;
+  const saved  = storageKey ? localStorage.getItem(storageKey) : null;
+  const wanted = [selectEl.value, saved].find(v => v && levels.includes(v)) || "medium";
+  selectEl.innerHTML = "";
+  levels.forEach(lv => {
+    const opt = document.createElement("option");
+    opt.value = lv; opt.textContent = REASONING_EFFORT_LABELS[lv] || lv;
+    selectEl.appendChild(opt);
+  });
+  selectEl.value = wanted;
+}

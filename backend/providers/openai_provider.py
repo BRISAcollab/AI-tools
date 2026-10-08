@@ -2,7 +2,7 @@
 openai_provider.py — OpenAI (ChatGPT / GPT) provider.
 
 Supports:
-  - Responses API      (gpt-5* family):   POST /v1/responses
+  - Responses API      (gpt-5* / gpt-6* families):   POST /v1/responses
   - Chat Completions   (all other GPT):   POST /v1/chat/completions
   - Inline PDF input on both endpoints when `pdf_bytes` is supplied
 """
@@ -16,7 +16,8 @@ import requests
 
 from .base import RateLimitError, SYSTEM_INSTRUCTION, parse_llm_json
 
-_REASONING_PREFIX = "gpt-5"
+# Reasoning families served by the Responses API (reasoning.effort / text.verbosity)
+_REASONING_PREFIXES = ("gpt-5", "gpt-6")
 
 
 def call_openai(
@@ -33,7 +34,7 @@ def call_openai(
     When `pdf_bytes` is provided, the PDF is attached inline as a base64
     `input_file` (Responses API) or `file` content (Chat Completions).
     """
-    is_reasoning = model.startswith(_REASONING_PREFIX)
+    is_reasoning = model.startswith(_REASONING_PREFIXES)
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
 
     pdf_b64 = None
@@ -97,6 +98,17 @@ def call_openai(
                 retry_after = 0.0
             raise RateLimitError(
                 f"OpenAI HTTP 429 (Retry-After={retry_after:.1f}s)",
+                retry_after=retry_after,
+            )
+        # 503 server_is_overloaded may carry Retry-After: treat it like a rate
+        # limit so the AIMD controller backs off and the hint is honoured.
+        if r.status_code == 503 and r.headers.get("Retry-After"):
+            try:
+                retry_after = float(r.headers.get("Retry-After", ""))
+            except (TypeError, ValueError):
+                retry_after = 0.0
+            raise RateLimitError(
+                f"OpenAI HTTP 503 overloaded (Retry-After={retry_after:.1f}s)",
                 retry_after=retry_after,
             )
         if r.status_code in (500, 502, 503, 504):

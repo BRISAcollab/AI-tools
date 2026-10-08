@@ -188,6 +188,11 @@
             <span>Model</span>
             <select id="modelSelect" required>
               <option value="" disabled>Select a model…</option>
+              <optgroup label="GPT-6 family (Reasoning)">
+                <option value="gpt-6-astra">GPT-6 Astra</option>
+                <option value="gpt-6.1-sol">GPT-6.1 Sol</option>
+                <option value="gpt-6-luna">GPT-6 Luna</option>
+              </optgroup>
               <optgroup label="GPT-5 family (Reasoning)">
                 <option value="gpt-5.5">GPT-5.5</option>
                 <option value="gpt-5.4">GPT-5.4</option>
@@ -384,15 +389,13 @@
             <span>OpenAI API Tier</span>
             <select id="tierSelect">
               <option value="" disabled>Select your tier…</option>
-              <option value="free">Free</option>
-              <option value="1">Tier 1</option>
-              <option value="2">Tier 2</option>
-              <option value="3" selected>Tier 3</option>
-              <option value="4">Tier 4</option>
-              <option value="5">Tier 5</option>
+              <option value="free">Free — up to $100/mo</option>
+              <option value="build" selected>Build — $5 purchased, up to $500/mo</option>
+              <option value="launch">Launch — $100 purchased, up to $5,000/mo</option>
+              <option value="grow">Grow — $500 purchased, up to $200,000/mo</option>
             </select>
           </label>
-          <p class="tier-hint">Select your OpenAI usage tier to auto-fill recommended concurrency settings. You can still adjust values manually. <a href="https://platform.openai.com/docs/guides/rate-limits/usage-tiers" target="_blank" rel="noopener">Check your tier</a></p>
+          <p class="tier-hint">Select your OpenAI usage tier to auto-fill recommended concurrency settings. You can still adjust values manually. <a href="https://developers.openai.com/api/docs/guides/rate-limits#usage-tiers" target="_blank" rel="noopener">Check your tier</a></p>
         </div>
 
         <div id="tierSection-anthropic" class="tier-selector hidden">
@@ -662,6 +665,11 @@
           <label class="field">
             <span>Model</span>
             <select id="ftModelSelect">
+              <optgroup label="GPT-6 family (Reasoning, PDF-capable)">
+                <option value="gpt-6-astra">GPT-6 Astra</option>
+                <option value="gpt-6.1-sol">GPT-6.1 Sol</option>
+                <option value="gpt-6-luna">GPT-6 Luna</option>
+              </optgroup>
               <optgroup label="GPT-5 family (Reasoning, PDF-capable)">
                 <option value="gpt-5.5">GPT-5.5</option>
                 <option value="gpt-5.4">GPT-5.4</option>
