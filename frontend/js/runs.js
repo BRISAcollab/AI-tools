@@ -89,6 +89,9 @@ async function refreshRuns() {
       runsState.jobs = (await resp.json()).jobs || [];
       const ids = new Set(runsState.jobs.map(j => j.id));
       runsState.selected.forEach(id => { if (!ids.has(id)) runsState.selected.delete(id); });
+      if (await autoResumeAwaiting()) {
+        runsState.jobs = (await (await fetch("/api/jobs", { headers: runsHeaders() })).json()).jobs || [];
+      }
       renderRuns();
     }
   } catch {}
@@ -194,6 +197,29 @@ function renderRunRow(j) {
     el("td", { title: costTitle }, fmtCost(cost.cost_total)),
     el("td", {}, actions),
   );
+}
+
+// Runs paused by a server restart resume on their own as soon as this page is
+// open and the provider's key is in this browser — the key is sent once, just
+// as when screening, and is still never stored on the server.
+const autoResumeTried = new Set();
+
+async function autoResumeAwaiting() {
+  const providers = [...new Set(runsState.jobs.filter(j => j.status === "awaiting_key").map(j => j.provider))];
+  let resumed = 0;
+  for (const p of providers) {
+    if (autoResumeTried.has(p) || !keyFor(p)) continue;
+    autoResumeTried.add(p);   // once per page load; a bad key falls back to the manual button
+    try {
+      const r = await (await runsApi("POST", "/api/jobs/resume-awaiting", { provider: p, api_key: keyFor(p) })).json();
+      resumed += r.resumed || 0;
+    } catch {}
+  }
+  if (resumed) {
+    showQueueNotice(`${resumed} run(s) paused by a server restart resumed automatically with the API key saved in this browser.`);
+    return true;
+  }
+  return false;
 }
 
 function renderAwaitingBanner() {

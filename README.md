@@ -109,7 +109,7 @@ The result file contains `screening_decision` (`include`/`exclude`/`maybe`) and 
 
 - A run executes on the server, so closing the tab, losing the connection or turning off your computer does not stop it. Reopen the site later to follow it and download the results.
 - Each article's result is written to disk as soon as it is finished. If the server restarts (redeploy, crash), unfinished runs **continue from the first unfinished article** — nothing is screened twice.
-- **API keys are never written to disk.** After a server restart, a run shows **Needs API key**: enter the key in Configuration and click **Resume all** (if the server has the provider's key set as an environment variable, e.g. `OPENAI_API_KEY`, runs resume automatically).
+- **API keys are never written to disk.** After a server restart, a run waits as **Needs API key** until someone opens the site: if the key is saved in that browser, the run resumes automatically; otherwise enter the key in Configuration and click **Resume all**.
 - Runs are tied to a **workspace code** stored in your browser (see the bottom of the Runs panel). Copy it to another computer to see the same runs there. Treat it like a password.
 - In production, set `DATA_DIR` to a persistent volume (see Environment Variables) — otherwise the container filesystem, and the saved runs with it, is wiped on every redeploy.
 
