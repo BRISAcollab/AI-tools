@@ -14,7 +14,7 @@ from typing import Any, Dict, Optional
 
 import requests
 
-from .base import RateLimitError, SYSTEM_INSTRUCTION, LLMResponseError, make_usage, parse_with_usage
+from .base import RateLimitError, SYSTEM_INSTRUCTION, LLMResponseError, FatalAPIError, make_usage, parse_with_usage
 
 # Reasoning families served by the Responses API (reasoning.effort / text.verbosity)
 _REASONING_PREFIXES = ("gpt-5", "gpt-6")
@@ -33,6 +33,14 @@ def _openai_usage(data: Dict[str, Any]) -> Dict[str, Any]:
         reasoning_tokens=out_det.get("reasoning_tokens"),
         model_version=(data.get("response") or data).get("model") or "",
     )
+
+
+def _error_code(r) -> str:
+    try:
+        err = (r.json() or {}).get("error") or {}
+        return str(err.get("code") or err.get("type") or "")
+    except Exception:
+        return ""
 
 
 def call_openai(
@@ -105,6 +113,11 @@ def call_openai(
         r = requests.post(url, headers=headers, json=body, timeout=request_timeout)
         if r.status_code == 200:
             break
+        # Errors that would hit every record: stop the run instead of retrying each one.
+        if r.status_code == 429 and _error_code(r) == "insufficient_quota":
+            raise FatalAPIError(f"OpenAI quota exhausted (insufficient_quota): {r.text[:200]}")
+        if r.status_code in (401, 403, 404):
+            raise FatalAPIError(f"OpenAI HTTP {r.status_code}: {r.text[:200]}")
         if r.status_code == 429:
             ra = r.headers.get("Retry-After", "")
             try:

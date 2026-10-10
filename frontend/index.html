@@ -15,15 +15,15 @@
         document.documentElement.setAttribute('data-theme','dark');
     })();
   </script>
-  <link rel="stylesheet" href="css/style.css?v=20261008b" />
+  <link rel="stylesheet" href="css/style.css?v=20261009" />
   <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js" defer
     onerror="(function(){var s=document.createElement('script');s.src='https://unpkg.com/xlsx@0.18.5/dist/xlsx.full.min.js';s.defer=true;document.head.appendChild(s);}())"></script>
-  <script src="js/utils.js?v=20261008b" defer></script>
-  <script src="js/screening.js?v=20261008b" defer></script>
-  <script src="js/fulltext.js?v=20261008b" defer></script>
-  <script src="js/runs.js?v=20261008b" defer></script>
-  <script src="js/report.js?v=20261008b" defer></script>
-  <script src="js/app.js?v=20261008b" defer></script>
+  <script src="js/utils.js?v=20261009" defer></script>
+  <script src="js/screening.js?v=20261009" defer></script>
+  <script src="js/fulltext.js?v=20261009" defer></script>
+  <script src="js/runs.js?v=20261009" defer></script>
+  <script src="js/report.js?v=20261009" defer></script>
+  <script src="js/app.js?v=20261009" defer></script>
 </head>
 <body>
 
@@ -128,7 +128,7 @@
           <ol class="how-to-steps">
             <li class="how-to-step">
               <div class="step-title">Pick a provider and a model</div>
-              <p>Use the <strong>OpenAI / Anthropic / Google</strong> selector. Paste your API key (the field next to each model dropdown has a <em>"How to get a key?"</em> link if you don't have one yet). For most reviews, a mid-tier reasoning model (e.g. <code>gpt-5-mini</code>, <code>claude-sonnet-4-6</code>, or <code>gemini-3-flash</code>) is the best cost/quality balance.</p>
+              <p>Use the <strong>OpenAI / Anthropic / Google</strong> selector. Paste your API key (the field next to each model dropdown has a <em>"How to get a key?"</em> link if you don't have one yet). For most reviews, a mid-tier reasoning model (e.g. <code>gpt-5-mini</code>, <code>claude-sonnet-5-5</code>, or <code>gemini-3-flash</code>) is the best cost/quality balance.</p>
             </li>
             <li class="how-to-step">
               <div class="step-title">Describe your study and criteria</div>
@@ -279,16 +279,20 @@
             <span>Model</span>
             <select id="modelSelectClaude">
               <option value="" disabled>Select a model…</option>
+              <optgroup label="Claude 5 family">
+                <option value="claude-fable-5-1">Claude Fable 5.1 (most capable)</option>
+                <option value="claude-opus-5-5" selected>Claude Opus 5.5</option>
+                <option value="claude-opus-5">Claude Opus 5</option>
+                <option value="claude-sonnet-5-5">Claude Sonnet 5.5</option>
+                <option value="claude-sonnet-5">Claude Sonnet 5</option>
+                <option value="claude-haiku-5-5">Claude Haiku 5.5</option>
+              </optgroup>
               <optgroup label="Claude 4 family">
+                <option value="claude-opus-4-8">Claude Opus 4.8</option>
                 <option value="claude-opus-4-7">Claude Opus 4.7</option>
                 <option value="claude-opus-4-6">Claude Opus 4.6</option>
-                <option value="claude-sonnet-4-6" selected>Claude Sonnet 4.6</option>
-                <option value="claude-sonnet-4-5-20250929">Claude Sonnet 4.5</option>
-                <option value="claude-haiku-4-5-20251001">Claude Haiku 4.5</option>
-              </optgroup>
-              <optgroup label="Claude Opus (legacy)">
-                <option value="claude-opus-4-5-20251101">Claude Opus 4.5</option>
-                <option value="claude-opus-4-1-20250805">Claude Opus 4.1</option>
+                <option value="claude-sonnet-4-6">Claude Sonnet 4.6</option>
+                <option value="claude-haiku-4-5">Claude Haiku 4.5</option>
               </optgroup>
             </select>
           </label>
@@ -305,7 +309,19 @@
             </ol>
             <p class="api-help-note">The key stays in your browser and is only sent to Anthropic when you screen. It is not stored on our server.</p>
           </details>
-          <div class="param-group">
+          <div id="paramsClaudeEffort" class="param-group">
+            <label class="field">
+              <span>Effort</span>
+              <select id="effortClaude">
+                <option value="low">Low</option>
+                <option value="medium" selected>Medium</option>
+                <option value="high">High</option>
+                <option value="xhigh">Extra high</option>
+                <option value="max">Max</option>
+              </select>
+            </label>
+          </div>
+          <div id="paramsClaudeTemp" class="param-group hidden">
             <label class="field">
               <span>Temperature (0–1)</span>
               <input id="temperatureClaude" type="number" min="0" max="1" step="0.1" value="0.2" />
@@ -412,14 +428,13 @@
           <label class="field">
             <span>Anthropic API Tier</span>
             <select id="tierSelectClaude">
-              <option value="1">Tier 1 — up to $100/mo</option>
-              <option value="2" selected>Tier 2 — up to $500/mo</option>
-              <option value="3">Tier 3 — up to $1,000/mo</option>
-              <option value="4">Tier 4 — up to $200,000/mo</option>
-              <option value="invoicing">Monthly Invoicing — no limit</option>
+              <option value="start">Start — spend cap $500/mo</option>
+              <option value="build" selected>Build — spend cap $1,000/mo</option>
+              <option value="scale">Scale — spend cap $200,000/mo</option>
+              <option value="custom">Custom — no cap</option>
             </select>
           </label>
-          <p class="tier-hint">Select your Anthropic usage tier to auto-fill recommended concurrency settings for Claude models. <a href="https://platform.claude.com/docs/en/api/rate-limits" target="_blank" rel="noopener">Check your tier</a></p>
+          <p class="tier-hint">Select your Anthropic usage tier to auto-fill recommended concurrency settings for Claude models. When the monthly spend cap is reached the run stops with a clear message (the API rejects every request until the next month). <a href="https://platform.claude.com/docs/en/api/rate-limits" target="_blank" rel="noopener">Check your tier</a></p>
         </div>
 
         <div id="tierSection-google" class="tier-selector hidden">
@@ -673,7 +688,7 @@
           <ol class="how-to-steps">
             <li class="how-to-step">
               <div class="step-title">Pick a provider and a model</div>
-              <p>Use a model that supports PDF input. <strong>Claude Sonnet 4.6</strong>, <strong>GPT-5</strong> family, and <strong>Gemini 3 Pro</strong> all do. The PDF is sent directly to the LLM — no text extraction step, so tables and figures are preserved.</p>
+              <p>Use a model that supports PDF input. <strong>Claude</strong> (5 and 4 families), <strong>GPT-5</strong> family, and <strong>Gemini 3 Pro</strong> all do. The PDF is sent directly to the LLM — no text extraction step, so tables and figures are preserved.</p>
             </li>
             <li class="how-to-step">
               <div class="step-title">Describe the study and refine criteria</div>
@@ -794,10 +809,20 @@
           <label class="field">
             <span>Model</span>
             <select id="ftModelSelectClaude">
+              <optgroup label="Claude 5 family (PDF-native)">
+                <option value="claude-fable-5-1">Claude Fable 5.1 (most capable)</option>
+                <option value="claude-opus-5-5" selected>Claude Opus 5.5</option>
+                <option value="claude-opus-5">Claude Opus 5</option>
+                <option value="claude-sonnet-5-5">Claude Sonnet 5.5</option>
+                <option value="claude-sonnet-5">Claude Sonnet 5</option>
+                <option value="claude-haiku-5-5">Claude Haiku 5.5</option>
+              </optgroup>
               <optgroup label="Claude 4 family (PDF-native)">
+                <option value="claude-opus-4-8">Claude Opus 4.8</option>
                 <option value="claude-opus-4-7">Claude Opus 4.7</option>
-                <option value="claude-sonnet-4-6" selected>Claude Sonnet 4.6</option>
-                <option value="claude-haiku-4-5-20251001">Claude Haiku 4.5</option>
+                <option value="claude-opus-4-6">Claude Opus 4.6</option>
+                <option value="claude-sonnet-4-6">Claude Sonnet 4.6</option>
+                <option value="claude-haiku-4-5">Claude Haiku 4.5</option>
               </optgroup>
             </select>
           </label>
@@ -805,7 +830,19 @@
             <span>Anthropic API Key</span>
             <input id="ftApiKeyClaude" type="password" placeholder="sk-ant-…" autocomplete="off" />
           </label>
-          <div class="param-group">
+          <div id="ftparamsClaudeEffort" class="param-group">
+            <label class="field">
+              <span>Effort</span>
+              <select id="ftEffortClaude">
+                <option value="low">Low</option>
+                <option value="medium" selected>Medium</option>
+                <option value="high">High</option>
+                <option value="xhigh">Extra high</option>
+                <option value="max">Max</option>
+              </select>
+            </label>
+          </div>
+          <div id="ftparamsClaudeTemp" class="param-group hidden">
             <label class="field">
               <span>Temperature (0–1)</span>
               <input id="ftTemperatureClaude" type="number" min="0" max="1" step="0.1" value="0.2" />

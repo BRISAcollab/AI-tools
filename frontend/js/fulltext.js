@@ -289,8 +289,7 @@ function ftCurrentParams() {
       if (t !== "") params.temperature = parseFloat(t);
     }
   } else if (ftState.provider === "anthropic") {
-    const t = document.getElementById("ftTemperatureClaude")?.value;
-    if (t !== "") params.temperature = parseFloat(t);
+    Object.assign(params, claudeParams(ftCurrentModel(), "ftEffortClaude", "ftTemperatureClaude"));
   } else if (ftState.provider === "google") {
     const t = document.getElementById("ftTemperatureGoogle")?.value;
     if (t !== "") params.temperature = parseFloat(t);
@@ -436,7 +435,7 @@ document.addEventListener("DOMContentLoaded", () => {
    "ftModelSelect", "ftModelSelectClaude", "ftModelSelectGoogle",
    "ftApiKey", "ftApiKeyClaude", "ftApiKeyGoogle",
    "ftVerbosity", "ftReasoningEffort",
-   "ftTemperature", "ftTemperatureClaude", "ftTemperatureGoogle"].forEach(id => {
+   "ftTemperature", "ftTemperatureClaude", "ftTemperatureGoogle", "ftEffortClaude"].forEach(id => {
     const el = document.getElementById(id);
     if (!el) return;
     const k = `ft_${id}`;
@@ -448,6 +447,12 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const ms = document.getElementById("ftModelSelect");
   if (ms) ms.addEventListener("change", ftToggleParamGroups);
+
+  ["ftModelSelect", "ftModelSelectClaude", "ftModelSelectGoogle"].forEach(id => ensureValidModel(document.getElementById(id)));
+  const ftClaude = document.getElementById("ftModelSelectClaude");
+  const ftSyncClaude = () => syncClaudeParams(ftClaude.value, document.getElementById("ftEffortClaude"),
+    document.getElementById("ftparamsClaudeEffort"), document.getElementById("ftparamsClaudeTemp"), "ft_ftEffortClaude");
+  if (ftClaude) { ftClaude.addEventListener("change", ftSyncClaude); ftSyncClaude(); }
 
   ftInitProviderSelector();
   ftInitCriteriaLists();

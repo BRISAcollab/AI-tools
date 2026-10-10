@@ -4,7 +4,7 @@ estimate the cost of each screening run from the exact token counts the APIs
 return.
 
 Prices change: update this table (and PRICES_AS_OF) when providers do.
-Sources (checked 2026-10-08):
+Sources (checked 2026-10-08; Anthropic 2026-10-09):
   OpenAI     https://developers.openai.com/api/docs/models/<model-id>
   Anthropic  https://platform.claude.com/docs/en/about-claude/pricing
   Google     https://ai.google.dev/gemini-api/docs/pricing
@@ -46,14 +46,19 @@ PRICES: Dict[str, tuple] = {
     "gpt-4o":        (2.5, 1.25, 10.0),
     "gpt-4o-mini":   (0.15, 0.075, 0.6),
     "gpt-3.5-turbo": (0.5, None, 1.5),
-    # Anthropic (cached = cache-read price)
-    "claude-opus-4-7":            (5.0, 0.5, 25.0),
-    "claude-opus-4-6":            (5.0, 0.5, 25.0),
-    "claude-opus-4-5-20251101":   (5.0, 0.5, 25.0),
-    "claude-opus-4-1-20250805":   (15.0, 1.5, 75.0),
-    "claude-sonnet-4-6":          (3.0, 0.3, 15.0),
-    "claude-sonnet-4-5-20250929": (3.0, 0.3, 15.0),
-    "claude-haiku-4-5-20251001":  (1.0, 0.1, 5.0),
+    # Anthropic (cached = cache-read price). Haiku 5.5: prompts <= 100K tokens
+    # ($0.50 / $2.50 above that - TIAB and typical full-text prompts are far below).
+    "claude-fable-5-1":  (10.0, 0.25, 50.0),
+    "claude-opus-5-5":   (4.0, 0.2, 20.0),
+    "claude-opus-5":     (5.0, 0.5, 25.0),
+    "claude-sonnet-5-5": (2.0, 0.1, 10.0),   # cache reads 5% of input (prompt-caching page)
+    "claude-sonnet-5":   (2.0, 0.2, 10.0),
+    "claude-haiku-5-5":  (0.1, 0.01, 0.5),
+    "claude-opus-4-8":   (5.0, 0.5, 25.0),
+    "claude-opus-4-7":   (5.0, 0.5, 25.0),
+    "claude-opus-4-6":   (5.0, 0.5, 25.0),
+    "claude-sonnet-4-6": (3.0, 0.3, 15.0),
+    "claude-haiku-4-5":  (1.0, 0.1, 5.0),
     # Google (output price includes thinking tokens)
     "gemini-3.1-pro-preview":        (2.0, 0.2, 12.0),
     "gemini-3-flash-preview":        (0.5, 0.05, 3.0),

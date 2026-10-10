@@ -22,7 +22,8 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 import requests
 
-from backend.providers import call_llm, RateLimitError, env_key_for, USAGE_KEYS, empty_usage, add_usage
+from backend.providers import (call_llm, RateLimitError, LLMRefusalError, FatalAPIError, env_key_for,
+                               USAGE_KEYS, empty_usage, add_usage)
 from backend import jobstore
 from backend.pricing import estimate_cost, PRICES_AS_OF
 
@@ -68,6 +69,18 @@ def _job_results(job_id: str, job: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Results of a TIAB job: in memory while running, from disk once finished."""
     res = job.get("results")
     return res if res is not None else jobstore.load_results(job_id)
+
+
+def _halted(job: Dict[str, Any]) -> bool:
+    """Stopped by the user, or by a fatal API error that would hit every record."""
+    return job.get("status") in ("cancelled", "error")
+
+
+def _halt_fatal(job: Dict[str, Any], lock: threading.Lock, err: Exception) -> None:
+    with lock:
+        if not _halted(job):
+            job["status"] = "error"
+            job["error"] = f"Run stopped: {err}"
 
 
 def _sum_usage(results: List[Dict[str, Any]], extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -344,7 +357,7 @@ def _run_job(job_id: str, job: Dict[str, Any]):
 
     def process_record(idx: int, rec: Dict[str, Any]):
         """Process a single record with per-record retry on failure."""
-        if job.get("status") == "cancelled":
+        if _halted(job):
             return
         title = rec.get("title") or ""
         abstract = rec.get("abstract") or ""
@@ -366,8 +379,10 @@ def _run_job(job_id: str, job: Dict[str, Any]):
                 acc.pop("model_version", None)
                 job["usage"].pop("model_version", None)
 
+        refusal: Optional[str] = None   # set when the model declined this record
+
         for attempt in range(1, record_max_retries + 1):
-            if job.get("status") == "cancelled":
+            if _halted(job):
                 _abandon()
                 return
             attempts = attempt
@@ -387,6 +402,21 @@ def _run_job(job_id: str, job: Dict[str, Any]):
                 # Signal success to the concurrency controller
                 adaptive.on_success()
                 # Success – stop retrying
+                break
+
+            except FatalAPIError as e:
+                # Every record would fail the same way (spend cap, bad key, bad model):
+                # stop the whole run instead of retrying each record.
+                _halt_fatal(job, lock, e)
+                _abandon()
+                return
+
+            except LLMRefusalError as e:
+                # The model declined this record; retrying the same request won't change that.
+                add_usage(rec_usage, e.usage)
+                error_log.append(f"attempt {attempt} [refusal]: {str(e)[:120]}")
+                refusal = e.category or "unspecified"
+                out = None
                 break
 
             except RateLimitError as e:
@@ -416,7 +446,8 @@ def _run_job(job_id: str, job: Dict[str, Any]):
             # All retries exhausted – use a safe fallback and flag the record
             out = {
                 "decision": "maybe",
-                "rationale": "screening failed after retries – manual review required",
+                "rationale": (f"model declined to screen this record (refusal: {refusal}) – manual review required"
+                              if refusal else "screening failed after retries – manual review required"),
                 "inclusion_evaluation": [{"criterion": c, "status": "unclear"} for c in inc],
                 "exclusion_evaluation": [{"criterion": c, "status": "unclear"} for c in exc],
             }
@@ -461,13 +492,13 @@ def _run_job(job_id: str, job: Dict[str, Any]):
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_concurrency) as executor:
         futures = []
         for idx, rec in enumerate(records, start=1):
-            if job.get("status") == "cancelled":
+            if _halted(job):
                 break
             if idx in done_idx:
                 continue
             futures.append(executor.submit(process_record, idx, rec))
         for f in concurrent.futures.as_completed(futures):
-            if job.get("status") == "cancelled":
+            if _halted(job):
                 for pending in futures:
                     pending.cancel()
                 break
@@ -477,7 +508,7 @@ def _run_job(job_id: str, job: Dict[str, Any]):
                 pass
 
     job["concurrency_stats"] = adaptive.stats
-    if job.get("status") != "cancelled":
+    if not _halted(job):
         job["status"] = "done"
 
 
@@ -493,10 +524,19 @@ _OWNER_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 RESUMABLE_STATUSES = {"awaiting_key", "cancelled", "error"}
 
 
+_queue_counter = __import__("itertools").count(1)
+
+
+def _queue_key(job: Dict[str, Any]) -> tuple:
+    """Queue order = order of the clicks. queued_at alone can tie (the Windows clock
+    ticks every ~15 ms), so a sequence number breaks ties instead of the random job id."""
+    return (job.get("queued_at") or 0, job.get("queue_seq") or 0)
+
+
 def _next_queued(owner: str) -> Optional[str]:
-    cands = [(j.get("queued_at") or 0, jid) for jid, j in JOBS.items()
+    cands = [(*_queue_key(j), jid) for jid, j in JOBS.items()
              if j.get("owner", "") == owner and j.get("status") == "queued"]
-    return min(cands)[1] if cands else None
+    return min(cands)[-1] if cands else None
 
 
 def _lane_loop(owner: str):
@@ -596,6 +636,7 @@ def start_job(payload: StartPayload):
             "queued": bool(payload.queue),
             "created_at": created,
             "queued_at": created,
+            "queue_seq": next(_queue_counter),
         }
     job = JOBS[job_id]
     try:
@@ -697,8 +738,8 @@ def list_jobs(x_owner: str = Header(default="")):
     if not _OWNER_RE.match(x_owner or ""):
         return {"jobs": []}
     mine = [(jid, j) for jid, j in JOBS.items() if j.get("owner") == x_owner]
-    queued = sorted((j.get("queued_at") or 0, jid) for jid, j in mine if j.get("status") == "queued")
-    queue_pos = {jid: i + 1 for i, (_, jid) in enumerate(queued)}
+    queued = sorted((*_queue_key(j), jid) for jid, j in mine if j.get("status") == "queued")
+    queue_pos = {t[-1]: i + 1 for i, t in enumerate(queued)}
     mine.sort(key=lambda t: t[1].get("created_at") or 0, reverse=True)
     return {"jobs": [_job_summary(jid, j, queue_pos) for jid, j in mine]}
 
@@ -717,6 +758,7 @@ def resume_job(job_id: str, payload: ResumePayload, x_owner: str = Header(defaul
     # Waiting-for-key runs keep their place; stopped/failed ones go to the end.
     if job.get("status") != "awaiting_key":
         job["queued_at"] = jobstore.now()
+        job["queue_seq"] = next(_queue_counter)
     job["status"] = "queued"
     job["error"] = None
     job.pop("finished_at", None)
@@ -1247,7 +1289,7 @@ def fulltext_worker(job_id: str):
     lock = threading.Lock()
 
     def process_pdf(idx: int, rec: Dict[str, Any]):
-        if job.get("status") == "cancelled":
+        if _halted(job):
             return
 
         filename = rec.get("filename") or f"document_{idx}.pdf"
@@ -1280,9 +1322,10 @@ def fulltext_worker(job_id: str):
         attempts = 0
         rec_usage = empty_usage()
         latency = 0.0
+        refusal: Optional[str] = None
 
         for attempt in range(1, record_max_retries + 1):
-            if job.get("status") == "cancelled":
+            if _halted(job):
                 return
             attempts = attempt
             try:
@@ -1303,6 +1346,17 @@ def fulltext_worker(job_id: str):
                     if decision not in {"include", "exclude", "maybe"}:
                         raise ValueError(f"Unexpected decision value: {decision!r}")
                 adaptive.on_success()
+                break
+
+            except FatalAPIError as e:
+                _halt_fatal(job, lock, e)
+                return
+
+            except LLMRefusalError as e:
+                add_usage(rec_usage, e.usage)
+                error_log.append(f"attempt {attempt} [refusal]: {str(e)[:120]}")
+                refusal = e.category or "unspecified"
+                out = None
                 break
 
             except RateLimitError as e:
@@ -1326,7 +1380,8 @@ def fulltext_worker(job_id: str):
         if out is None:
             out = {
                 "decision": "maybe",
-                "rationale": "full-text screening failed after retries – manual review required",
+                "rationale": (f"model declined to screen this article (refusal: {refusal}) – manual review required"
+                              if refusal else "full-text screening failed after retries – manual review required"),
                 "inclusion_evaluation": [{"criterion": c, "status": "unclear"} for c in inc],
                 "exclusion_evaluation": [{"criterion": c, "status": "unclear"} for c in exc],
             }
@@ -1366,11 +1421,11 @@ def fulltext_worker(job_id: str):
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_concurrency) as executor:
         futures = []
         for idx, rec in enumerate(pdfs, start=1):
-            if job.get("status") == "cancelled":
+            if _halted(job):
                 break
             futures.append(executor.submit(process_pdf, idx, rec))
         for f in concurrent.futures.as_completed(futures):
-            if job.get("status") == "cancelled":
+            if _halted(job):
                 for pending in futures:
                     pending.cancel()
                 break
@@ -1380,7 +1435,7 @@ def fulltext_worker(job_id: str):
                 pass
 
     job["concurrency_stats"] = adaptive.stats
-    if job.get("status") != "cancelled":
+    if not _halted(job):
         job["status"] = "done"
 
 

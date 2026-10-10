@@ -28,6 +28,19 @@ class LLMResponseError(RuntimeError):
         self.usage = usage
 
 
+class LLMRefusalError(LLMResponseError):
+    """The model declined this record (stop_reason "refusal"). Retrying the same
+    request is pointless, so the record goes straight to manual review."""
+    def __init__(self, message: str, usage: Dict[str, Any] | None = None, category: str | None = None):
+        super().__init__(message, usage)
+        self.category = category
+
+
+class FatalAPIError(RuntimeError):
+    """An error that will hit every record (spend cap reached, invalid key, unknown
+    model, rejected parameters): the job stops instead of retrying each record."""
+
+
 # Normalised token usage, identical across providers:
 #   input_tokens        all prompt tokens, cached ones included
 #   cached_input_tokens prompt tokens served from cache (billed at a lower rate)

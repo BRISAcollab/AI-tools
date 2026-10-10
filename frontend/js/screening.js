@@ -105,12 +105,13 @@ const TIER_PRESETS = {
     launch: { concurrent: 40, concurrent_max: 80,  concurrent_min: 4, record_retries: 3, aiup_after: 4,  max_retries: 5, base_backoff: 0.5 },
     grow:   { concurrent: 50, concurrent_max: 100, concurrent_min: 5, record_retries: 3, aiup_after: 3,  max_retries: 5, base_backoff: 0.5 },
   },
+  // Claude 5.x / 4.x per model: Start 1k RPM, 2M ITPM, 400k OTPM · Build 5k RPM, 5M ITPM, 1M OTPM ·
+  // Scale 10k RPM, 10M ITPM, 2M OTPM (Fable 5.x is lower). OTPM (thinking included) binds first.
   anthropic: {
-    "1":        { concurrent: 3,  concurrent_max: 5,   concurrent_min: 1, record_retries: 3, aiup_after: 10, max_retries: 5, base_backoff: 2.0 },
-    "2":        { concurrent: 8,  concurrent_max: 15,  concurrent_min: 1, record_retries: 3, aiup_after: 7,  max_retries: 5, base_backoff: 1.5 },
-    "3":        { concurrent: 15, concurrent_max: 30,  concurrent_min: 2, record_retries: 3, aiup_after: 5,  max_retries: 5, base_backoff: 1.0 },
-    "4":        { concurrent: 30, concurrent_max: 60,  concurrent_min: 3, record_retries: 3, aiup_after: 4,  max_retries: 5, base_backoff: 0.5 },
-    invoicing:  { concurrent: 50, concurrent_max: 100, concurrent_min: 5, record_retries: 3, aiup_after: 3,  max_retries: 5, base_backoff: 0.5 },
+    start:  { concurrent: 10, concurrent_max: 20,  concurrent_min: 2, record_retries: 3, aiup_after: 6, max_retries: 5, base_backoff: 1.5 },
+    build:  { concurrent: 30, concurrent_max: 60,  concurrent_min: 3, record_retries: 3, aiup_after: 4, max_retries: 5, base_backoff: 1.0 },
+    scale:  { concurrent: 50, concurrent_max: 100, concurrent_min: 5, record_retries: 3, aiup_after: 3, max_retries: 5, base_backoff: 0.5 },
+    custom: { concurrent: 50, concurrent_max: 100, concurrent_min: 5, record_retries: 3, aiup_after: 3, max_retries: 5, base_backoff: 0.5 },
   },
   google: {
     free: { concurrent: 2,  concurrent_max: 4,  concurrent_min: 1, record_retries: 3, aiup_after: 10, max_retries: 5, base_backoff: 2.0 },
@@ -151,7 +152,14 @@ function initAdvancedSettings() {
 
   const tierClaude = document.getElementById("tierSelectClaude");
   if (tierClaude) {
-    const saved = localStorage.getItem("tierSelectClaude");
+    // Anthropic replaced Tiers 1-4 / Monthly Invoicing with Start / Build / Scale / Custom.
+    const LEGACY_CLAUDE_TIERS = { "1": "start", "2": "start", "3": "build", "4": "scale", invoicing: "custom" };
+    let saved = localStorage.getItem("tierSelectClaude");
+    if (saved && LEGACY_CLAUDE_TIERS[saved]) {
+      saved = LEGACY_CLAUDE_TIERS[saved];
+      localStorage.setItem("tierSelectClaude", saved);
+      if (state.provider === "anthropic") applyTierPreset("anthropic", saved);
+    }
     if (saved) tierClaude.value = saved;
     tierClaude.addEventListener("change", () => {
       localStorage.setItem("tierSelectClaude", tierClaude.value);
@@ -402,8 +410,7 @@ function buildPayload() {
     api_key = (document.getElementById("apiKeyClaude")?.value || "").trim();
     if (!model)   throw new Error("Select a Claude model.");
     if (!api_key) throw new Error("Enter your Anthropic API key.");
-    const t = document.getElementById("temperatureClaude")?.value?.trim();
-    if (t) params.temperature = Number(t);
+    Object.assign(params, claudeParams(model, "effortClaude", "temperatureClaude"));
   } else if (provider === "google") {
     model   = document.getElementById("modelSelectGoogle")?.value || "";
     api_key = (document.getElementById("apiKeyGoogle")?.value || "").trim();
@@ -640,7 +647,12 @@ function showProgress(jobId) {
         if (btnCancel) btnCancel.disabled = true;
         if (btnRestart) btnRestart.classList.remove("hidden");
       }
-      if (data.status === "error") { es.close(); stopPolling(); stopElapsed(); showError("Backend reported an error (check server logs)."); if (btnCancel) btnCancel.disabled = true; }
+      if (data.status === "error") {
+        es.close(); stopPolling(); stopElapsed();
+        showError(data.error || "Backend reported an error (check server logs).");
+        label.textContent = `Stopped at ${processed} of ${total}`;
+        if (btnCancel) btnCancel.disabled = true;
+      }
     } catch {}
   };
   es.onerror = () => showError("Lost connection to backend while streaming progress. Is the server running?");

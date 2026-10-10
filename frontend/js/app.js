@@ -19,7 +19,7 @@ const savePref = debounce((id, value) => localStorage.setItem(id, value), 200);
   "exclusionCriteria",
   "apiKey", "apiKeyClaude", "apiKeyGoogle",
   "verbosity", "reasoningEffort",
-  "temperature", "temperatureClaude", "temperatureGoogle",
+  "temperature", "temperatureClaude", "temperatureGoogle", "effortClaude",
   "tierSelect", "tierSelectClaude", "tierSelectGoogle",
   "adv_concurrent", "adv_concurrent_max", "adv_concurrent_min",
   "adv_record_retries", "adv_aiup_after", "adv_max_retries", "adv_base_backoff",
@@ -67,7 +67,7 @@ document.addEventListener("DOMContentLoaded", () => {
     "studySynopsis",
     "apiKey", "apiKeyClaude", "apiKeyGoogle",
     "verbosity", "reasoningEffort",
-    "temperature", "temperatureClaude", "temperatureGoogle",
+    "temperature", "temperatureClaude", "temperatureGoogle", "effortClaude",
   ];
   restoreIds.forEach(id => {
     const v = localStorage.getItem(id);
@@ -80,6 +80,12 @@ document.addEventListener("DOMContentLoaded", () => {
     ms.addEventListener("change", toggleParamGroups);
     toggleParamGroups();
   }
+
+  ["modelSelect", "modelSelectClaude", "modelSelectGoogle"].forEach(id => ensureValidModel(document.getElementById(id)));
+  const mc = document.getElementById("modelSelectClaude");
+  const syncClaude = () => syncClaudeParams(mc.value, document.getElementById("effortClaude"),
+    document.getElementById("paramsClaudeEffort"), document.getElementById("paramsClaudeTemp"), "effortClaude");
+  if (mc) { mc.addEventListener("change", syncClaude); syncClaude(); }
 
   addParamTooltips();
   initCriteriaLists();

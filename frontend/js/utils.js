@@ -160,3 +160,54 @@ function localDateYYYYMMDD(d = new Date()) {
   const p = n => String(n).padStart(2, "0");
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}`;
 }
+
+// ── Claude models ─────────────────────────────────────────────────────────────
+
+// Effort levels each Claude model accepts (`output_config.effort`). Claude Haiku 4.5
+// has no effort parameter; it is the only listed model that still takes temperature.
+const CLAUDE_EFFORTS = {
+  "claude-fable-5-1": _EFF_LOW_MAX, "claude-opus-5-5": _EFF_LOW_MAX, "claude-opus-5": _EFF_LOW_MAX,
+  "claude-sonnet-5-5": _EFF_LOW_MAX, "claude-sonnet-5": _EFF_LOW_MAX, "claude-haiku-5-5": _EFF_LOW_MAX,
+  "claude-opus-4-8": _EFF_LOW_MAX, "claude-opus-4-7": _EFF_LOW_MAX,
+  "claude-opus-4-6": ["low", "medium", "high", "max"], "claude-sonnet-4-6": ["low", "medium", "high", "max"],
+};
+const CLAUDE_TEMPERATURE_MODELS = new Set(["claude-haiku-4-5"]);
+
+// Show Effort (with the model's levels) or Temperature for the selected Claude model.
+function syncClaudeParams(model, effortSel, effortWrap, tempWrap, storageKey) {
+  const levels = CLAUDE_EFFORTS[model];
+  if (effortWrap) effortWrap.classList.toggle("hidden", !levels);
+  if (tempWrap) tempWrap.classList.toggle("hidden", !CLAUDE_TEMPERATURE_MODELS.has(model));
+  if (!levels || !effortSel) return;
+  const saved = storageKey ? (() => { try { return localStorage.getItem(storageKey); } catch { return null; } })() : null;
+  const wanted = [effortSel.value, saved].find(v => v && levels.includes(v)) || "medium";
+  effortSel.innerHTML = "";
+  levels.forEach(lv => {
+    const opt = document.createElement("option");
+    opt.value = lv; opt.textContent = REASONING_EFFORT_LABELS[lv] || lv;
+    effortSel.appendChild(opt);
+  });
+  effortSel.value = wanted;
+}
+
+// A model saved in this browser that is no longer offered (renamed or retired)
+// would leave the <select> empty: fall back to the option marked as default.
+function ensureValidModel(selectEl) {
+  if (!selectEl || selectEl.value) return;
+  const def = [...selectEl.options].find(o => o.defaultSelected && !o.disabled)
+           || [...selectEl.options].find(o => !o.disabled);
+  if (def) selectEl.value = def.value;
+}
+
+// Request params for a Claude model from the visible fields.
+function claudeParams(model, effortId, tempId) {
+  const params = {};
+  if (CLAUDE_EFFORTS[model]) {
+    const e = document.getElementById(effortId)?.value;
+    if (e) params.reasoning_effort = e;
+  } else if (CLAUDE_TEMPERATURE_MODELS.has(model)) {
+    const t = document.getElementById(tempId)?.value?.trim();
+    if (t) params.temperature = Number(t);
+  }
+  return params;
+}
